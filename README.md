@@ -1,4 +1,4 @@
-# MiniArcadeConsole
+# Mini Arcade Console
 
 A single-file firmware for a pocket-sized arcade console built on an
 **ESP32 DevKit V1**, driven by a **1.8" ST7735 128×160 SPI TFT** and one
