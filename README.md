@@ -318,3 +318,7 @@ particle system are all reusable as-is.
   `TFT_TAB_INIT` tweak described in §4.
 * **Best scores are per-console.** They live in NVS and survive reset, but there
   is no export/import.
+
+---
+
+**About the author:** I'm Aarav, a 15-year-old developer, and this project is one of my self-taught experiments. Found a bug or have an idea? Open an issue â€” I'd love to hear it.
