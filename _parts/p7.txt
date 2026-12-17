@@ -1,0 +1,462 @@
+// ============================================================================
+//  PART 7 - GAME 7 "FLIP DROP" (gravity flip) + GAME 8 "BRICK BLAST"
+// ============================================================================
+
+// ===========================================================================
+//  GAME 7 - FLIP DROP   (original gravity-flipping obstacle runner)
+//    * ride floor or ceiling, BTN flips gravity
+//    * procedural obstacles (floor / ceiling / narrowing combos), coins
+//    * scrolling tunnel, increasing speed, distance score, game over
+// ===========================================================================
+#define FP_CEIL  18
+#define FP_FLOOR 118
+#define FP_OBS   4
+
+struct FpObs { int16_t x; int16_t th; int16_t bh; int8_t coin; };  // th/bh = block heights
+FpObs fpObs[FP_OBS];
+uint8_t fpPhase = GP_READY;
+int16_t fpY = FP_FLOOR - 8;
+int8_t  fpG = 1;          // gravity direction: +1 down, -1 up
+int8_t  fpVy = 0;
+int16_t fpSpeed = 2;
+int32_t fpDist = 0;
+uint16_t fpScore = 0, fpCoins = 0;
+uint8_t fpFlash = 0;
+int16_t fpTrail[3][2];
+
+static void fpRecycle(FpObs *o, int16_t spawnX) {
+  o->x = spawnX;
+  uint8_t playH = (uint8_t)(FP_FLOOR - FP_CEIL);
+  bool dbl = (rnd(100) < 22 && fpDist > 400);
+  if (dbl) {
+    // narrowing passage: a block from the ceiling AND one from the floor
+    uint8_t h1 = (uint8_t)(16 + rnd(14));
+    uint8_t h2 = (uint8_t)(16 + rnd(14));
+    if ((int16_t)(h1 + h2) > playH - 38) h2 = (uint8_t)(playH - 38 - h1);
+    o->th = h1;
+    o->bh = h2;
+    o->coin = (int8_t)(FP_CEIL + h1 + 10 + rnd(30));
+    return;
+  }
+  bool top = (rnd(100) < 50);
+  uint8_t h = (uint8_t)(22 + rnd(16) + (fpDist > 900 ? 6 : 0));
+  if (h > 46) h = 46;
+  o->th = top ? (int16_t)h : 0;
+  o->bh = top ? 0 : (int16_t)h;
+  o->coin = (rnd(100) < 45) ? (int8_t)(FP_CEIL + 14 + rnd(66)) : -1;
+}
+
+static void fpInit(void) {
+  fpPhase = GP_READY; fpY = FP_FLOOR - 8; fpG = 1; fpVy = 0;
+  fpSpeed = 2; fpDist = 0; fpScore = 0; fpCoins = 0; fpFlash = 0;
+  memset(fpTrail, 0, sizeof(fpTrail));
+  for (uint8_t i = 0; i < FP_OBS; i++) fpRecycle(&fpObs[i], (int16_t)(SCREEN_W + 30 + i * 84));
+  partsClear();
+}
+
+static bool fpBoxHit(int16_t x, int16_t y, int16_t w, int16_t h) {
+  return (38 > x && 30 < x + w && fpY + 8 > y && fpY < y + h);
+}
+
+static void fpUpdate(void) {
+  if (fpPhase == GP_READY) {
+    if (J.shortPress) { fpPhase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (fpPhase == GP_OVER) {
+    partsUpdate();
+    if (J.shortPress) { fpInit(); markActivity(); }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  markActivity();
+
+  if (J.press) {                       // flip gravity
+    fpG = (int8_t)-fpG;
+    fpVy = (int8_t)(fpG * 1);
+    fpFlash = 3;
+    partsSpawn(PT_SPARK, 34, (int16_t)(fpY + 4), 0, 0, 8);
+  }
+
+  // physics
+  fpVy = (int8_t)(fpVy + fpG);
+  if (fpVy > 5) fpVy = 5;
+  if (fpVy < -5) fpVy = -5;
+  fpY = (int16_t)(fpY + fpVy);
+  if (fpG > 0 && fpY + 8 >= FP_FLOOR) { fpY = FP_FLOOR - 8; fpVy = 0; }
+  if (fpG < 0 && fpY <= FP_CEIL)      { fpY = FP_CEIL; fpVy = 0; }
+
+  // scroll + difficulty
+  fpDist += fpSpeed;
+  fpSpeed = (int16_t)(2 + fpDist / 700);
+  if (fpSpeed > 4) fpSpeed = 4;
+  fpScore = (uint16_t)(fpDist / 6 + fpCoins * 25);
+
+  int16_t maxX = -60;
+  for (uint8_t i = 0; i < FP_OBS; i++) {
+    FpObs *o = &fpObs[i];
+    o->x = (int16_t)(o->x - fpSpeed);
+    if (o->x > maxX) maxX = o->x;
+    int16_t th = o->th, bh = o->bh;
+    // collisions (player box 30..38, fpY..fpY+8) vs the top / bottom blocks
+    if (th && fpBoxHit(o->x, FP_CEIL, 16, th))   { fpPhase = GP_OVER; shakeAdd(4); }
+    if (bh && fpBoxHit(o->x, (int16_t)(FP_FLOOR - bh), 16, bh)) { fpPhase = GP_OVER; shakeAdd(4); }
+    if (fpPhase == GP_OVER) {
+      updateBest(G_FLIP, fpScore);
+      for (uint8_t k = 0; k < 5; k++)
+        partsSpawn(PT_SMOKE, 34, (int16_t)(fpY + 4), (int8_t)((int8_t)rnd(5) - 2),
+                   (int8_t)((int8_t)rnd(3) - 1), 20);
+      return;
+    }
+    // coin pickup
+    if (o->coin >= 0 && 38 > o->x - 6 && 30 < o->x + 16) {
+      int16_t cy = o->coin;
+      if (fpY + 8 > cy - 4 && fpY < cy + 4) {
+        o->coin = -1;
+        fpCoins++;
+        partsSpawn(PT_COIN, 34, cy, 0, -1, 14);
+      }
+    }
+    // recycle past the left edge
+    if (o->x < -40) fpRecycle(o, (int16_t)(maxX + 76 + rnd(30)));
+  }
+  if (fpFlash) fpFlash--;
+
+  // trail
+  fpTrail[2][0] = fpTrail[1][0]; fpTrail[2][1] = fpTrail[1][1];
+  fpTrail[1][0] = fpTrail[0][0]; fpTrail[1][1] = fpTrail[0][1];
+  fpTrail[0][0] = 34; fpTrail[0][1] = (int16_t)(fpY + 4);
+  partsUpdate();
+}
+
+static void fpDraw(void) {
+  fb.fillScreen(RGB(10, 8, 24));
+  // scrolling grid backdrop
+  int16_t gx = (int16_t)(-(fpDist % 24));
+  for (int16_t x = gx; x < SCREEN_W; x += 24) fb.drawFastVLine(x, FP_CEIL, FP_FLOOR - FP_CEIL, RGB(22, 18, 44));
+  for (int16_t y = FP_CEIL; y < FP_FLOOR; y += 24) fb.drawFastHLine(0, y, SCREEN_W, RGB(22, 18, 44));
+
+  // surfaces (rails with teeth)
+  fb.fillRect(0, 0, SCREEN_W, FP_CEIL, RGB(40, 34, 70));
+  fb.fillRect(0, FP_FLOOR, SCREEN_W, SCREEN_H - FP_FLOOR, RGB(40, 34, 70));
+  fb.fillRect(0, FP_CEIL - 2, SCREEN_W, 2, C_PURPLE);
+  fb.fillRect(0, FP_FLOOR, SCREEN_W, 2, C_PURPLE);
+  for (int16_t x = (int16_t)(-(fpDist % 10)); x < SCREEN_W; x += 10) {
+    fb.fillRect(x, (int16_t)(FP_CEIL - 6), 5, 4, RGB(70, 60, 120));
+    fb.fillRect(x, (int16_t)(FP_FLOOR + 2), 5, 4, RGB(70, 60, 120));
+  }
+
+  // obstacles (neon blocks)
+  for (uint8_t i = 0; i < FP_OBS; i++) {
+    FpObs *o = &fpObs[i];
+    if (o->x > SCREEN_W || o->x < -40) continue;
+    int16_t th = o->th, bh = o->bh;
+    if (th) {
+      fb.fillRect(o->x, FP_CEIL, 16, th, RGB(150, 60, 190));
+      fb.fillRect(o->x, (int16_t)(FP_CEIL + th - 3), 16, 3, C_PINK);
+      fb.drawFastVLine((int16_t)(o->x + 3), FP_CEIL, th, RGB(190, 110, 230));
+    }
+    if (bh) {
+      fb.fillRect(o->x, (int16_t)(FP_FLOOR - bh), 16, bh, RGB(150, 60, 190));
+      fb.fillRect(o->x, (int16_t)(FP_FLOOR - bh), 16, 3, C_PINK);
+      fb.drawFastVLine((int16_t)(o->x + 3), (int16_t)(FP_FLOOR - bh), bh, RGB(190, 110, 230));
+    }
+    // coin
+    if (o->coin >= 0) {
+      uint8_t ph = (uint8_t)(((millis() / 120) + i) & 3);
+      fb.fillEllipse((int16_t)(o->x + 8), o->coin, (ph < 2) ? 3 : 1, 3, C_GOLD);
+      fb.drawEllipse((int16_t)(o->x + 8), o->coin, (ph < 2) ? 3 : 1, 3, RGB(180, 130, 0));
+    }
+  }
+
+  // player cube + trail
+  for (uint8_t t = 2; t > 0; t--) {
+    if (fpTrail[t][0] || fpTrail[t][1])
+      fb.fillRect((int16_t)(fpTrail[t][0] - 3), (int16_t)(fpTrail[t][1] - 3), 6, 6, RGB(30, 60, 90));
+  }
+  uint16_t cubeCol = (fpFlash) ? 0xFFFF : C_CYAN;
+  fb.fillRoundRect(30, fpY, 8, 8, 2, cubeCol);
+  fb.drawRoundRect(30, fpY, 8, 8, 2, RGB(20, 70, 100));
+  // eye looks toward gravity
+  int16_t ey = (int16_t)(fpG > 0 ? fpY + 5 : fpY + 2);
+  fb.fillCircle(34, ey, 2, 0xFFFF);
+  fb.drawPixel(35, ey, P_EYE);
+  partsDraw();
+
+  hudDraw("FLIP DROP", fpScore);
+  textAt(58, 3, "COIN", C_DIM, 1);
+  numRight(104, 3, fpCoins, C_GOLD, 1);
+  // gravity direction indicator
+  if (fpG > 0) fb.fillTriangle(146, 5, 143, 1, 149, 1, C_CYAN);
+  else         fb.fillTriangle(146, 1, 143, 5, 149, 5, C_CYAN);
+
+  if (fpPhase == GP_READY) {
+    dimScreen(1);
+    panel(18, 36, 124, 56, C_PANEL, C_EDGE);
+    textCenter(42, "FLIP DROP", C_ACCENT, 2);
+    textCenter(62, "BTN=FLIP GRAVITY", C_TEXT, 1);
+    textCenter(70, "RIDE FLOOR + CEILING", C_TEXT, 1);
+    if ((millis() / 400) & 1) textCenter(82, "PRESS TO START", C_CYAN, 1);
+  } else if (fpPhase == GP_OVER) {
+    overOverlay("SPLAT!", fpScore, bestScore[G_FLIP], C_RED);
+  }
+}
+
+// ===========================================================================
+//  GAME 8 - BRICK BLAST   (paddle + ball + brick rows)
+//    * angled paddle deflection, brick hit flashes, 3 lives
+//    * 3 levels with tougher layouts, win screen, restart
+// ===========================================================================
+#define BB_COLS 10
+#define BB_ROWS 5
+#define BB_BW   15
+#define BB_BH   8
+#define BB_BX   1          // left margin
+#define BB_BY   18
+
+uint8_t  bbBrick[BB_ROWS][BB_COLS];   // 0 = gone, 1..2 = hits left
+uint8_t  bbPhase = GP_READY;
+int16_t  bbPX = 67;                   // paddle left X
+int32_t  bbBX = 80 * 8, bbBY = 100 * 8;   // ball pos in 1/8 px
+int32_t  bbVX = 0, bbVY = 0;              // ball vel in 1/8 px/frame
+int8_t   bbMag = 20;                  // speed magnitude (1/8 px/frame)
+uint8_t  bbLives = 3, bbLevel = 1;
+uint16_t bbScore = 0;
+bool     bbStuck = true;
+uint8_t  bbHitFlash = 0;
+int16_t  bbFlashR = -1, bbFlashC = -1;
+
+static void bbBuildLevel(uint8_t lvl) {
+  for (uint8_t r = 0; r < BB_ROWS; r++)
+    for (uint8_t c = 0; c < BB_COLS; c++) {
+      uint8_t hp = 1;
+      if (lvl >= 2 && r < 2) hp = 2;          // tougher top rows
+      if (lvl >= 3 && r < 3) hp = 2;
+      if (lvl >= 3 && (r == 4) && (c & 1)) hp = 0;   // gaps in bottom row
+      bbBrick[r][c] = hp;
+    }
+}
+
+static void bbInit(void) {
+  bbPhase = GP_READY; bbPX = 67; bbLives = 3; bbScore = 0; bbLevel = 1;
+  bbStuck = true; bbVX = bbVY = 0; bbMag = 20;
+  bbBX = 80 * 8; bbBY = 100 * 8;
+  bbBuildLevel(1);
+  partsClear();
+}
+
+static void bbLaunch(void) {
+  bbStuck = false;
+  bbVY = (int32_t)-bbMag;
+  bbVX = (int32_t)(bbMag / 2);
+  if (rnd(100) < 50) bbVX = -bbVX;
+}
+
+static void bbBounceOffPaddle(void) {
+  int16_t ballPx = (int16_t)(bbBX >> 3);
+  int16_t rel = (int16_t)(ballPx - (bbPX + 13));   // -13..13 from centre
+  int16_t vx = (int16_t)((rel * bbMag) / 14);
+  if (vx > bbMag) vx = bbMag;
+  if (vx < -bbMag) vx = -bbMag;
+  if (vx >= -4 && vx <= 4) vx = (rel >= 0) ? 6 : -6;   // avoid dead-centre stalls
+  bbVX = vx;
+  bbVY = -((int32_t)bbMag - (abs(vx) / 4));
+  if (bbVY > -14) bbVY = -14;
+}
+
+//  Brick AABB test; returns true on contact (and resolves the axis given).
+static bool bbBrickHit(int16_t px, int16_t py, int8_t axis, int8_t dir) {
+  for (uint8_t r = 0; r < BB_ROWS; r++) {
+    for (uint8_t c = 0; c < BB_COLS; c++) {
+      if (!bbBrick[r][c]) continue;
+      int16_t bx = (int16_t)(BB_BX + c * (BB_BW + 1));
+      int16_t by = (int16_t)(BB_BY + r * (BB_BH + 1));
+      if (px + 5 > bx && px < bx + BB_BW && py + 5 > by && py < by + BB_BH) {
+        if (bbBrick[r][c] > 1) {
+          bbBrick[r][c]--;
+        } else {
+          bbBrick[r][c] = 0;
+          bbScore = (uint16_t)(bbScore + (uint16_t)((BB_ROWS - r) * 10));
+          partsSpawn(PT_SPARK, (int16_t)(bx + 7), (int16_t)(by + 4), 0, 0, 10);
+        }
+        bbFlashR = (int16_t)r; bbFlashC = (int16_t)c; bbHitFlash = 4;
+        if (axis == 0) bbVX = -bbVX; else bbVY = -bbVY;
+        (void)dir;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static void bbUpdate(void) {
+  if (bbPhase == GP_READY) {
+    if (J.shortPress) { bbPhase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (bbPhase == GP_CLEAR) {
+    partsUpdate();
+    if (J.shortPress) {
+      bbLevel++;
+      if (bbLevel > 3) { bbPhase = GP_WIN; confettiBurst(80, 60); }
+      else {
+        bbBuildLevel(bbLevel);
+        bbMag = (int8_t)(20 + bbLevel * 4);
+        bbStuck = true; bbVX = bbVY = 0;
+        bbBX = (int32_t)((bbPX + 13) * 8); bbBY = 100 * 8;
+        bbPhase = GP_PLAY;
+      }
+      markActivity();
+    }
+    return;
+  }
+  if (bbPhase == GP_WIN) {
+    partsUpdate();
+    if (J.shortPress) { bbInit(); markActivity(); }
+    return;
+  }
+  if (bbPhase == GP_OVER) {
+    if (J.shortPress) { bbInit(); markActivity(); }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  markActivity();
+
+  // paddle (digital steering = precise at this size)
+  if (J.dirX < 0) bbPX = (int16_t)(bbPX - 4);
+  if (J.dirX > 0) bbPX = (int16_t)(bbPX + 4);
+  bbPX = (int16_t)clampi(bbPX, 1, SCREEN_W - 27);
+
+  if (bbStuck) {
+    bbBX = (int32_t)((bbPX + 13) * 8);
+    bbBY = 100 * 8;
+    if (J.press) bbLaunch();
+  } else {
+    // ball position is kept in 1/8 px units; velocity is 1/8 px per frame
+    int32_t mvX = bbVX, mvY = bbVY;
+
+    bbBX += mvX;
+    int16_t bxp = (int16_t)(bbBX >> 3);
+    int16_t byp = (int16_t)(bbBY >> 3);
+    if (bbBX < 1 * 8)       { bbBX = 1 * 8; bbVX = -bbVX; }
+    if (bbBX > (SCREEN_W - 6) * 8) { bbBX = (SCREEN_W - 6) * 8; bbVX = -bbVX; }
+    if (bbBrickHit((int16_t)(bbBX >> 3), byp, 0, 0)) bbBX -= mvX;   // undo x move
+
+    bbBY += mvY;
+    bxp = (int16_t)(bbBX >> 3);
+    byp = (int16_t)(bbBY >> 3);
+    if (bbBY < 13 * 8) { bbBY = 13 * 8; bbVY = -bbVY; }            // bounce off HUD line
+    if (bbBrickHit(bxp, byp, 1, 0)) bbBY -= mvY;                    // undo y move
+
+    // paddle deflection
+    bxp = (int16_t)(bbBX >> 3);
+    byp = (int16_t)(bbBY >> 3);
+    if (bbVY > 0 && byp + 5 >= 116 && byp <= 121 &&
+        bxp + 5 > bbPX && bxp < bbPX + 26) {
+      bbBY = (116 - 5) * 8;              // rest just above the paddle
+      bbBounceOffPaddle();
+    }
+
+    // bottom = life lost
+    if (bbBY > 132 * 8) {
+      bbLives--;
+      if (bbLives == 0) {
+        bbPhase = GP_OVER;
+        updateBest(G_BRICK, bbScore);
+      } else {
+        bbStuck = true; bbVX = bbVY = 0;
+        bbBX = (int32_t)((bbPX + 13) * 8); bbBY = 100 * 8;
+      }
+    }
+  }
+
+  // level cleared?
+  bool any = false;
+  for (uint8_t r = 0; r < BB_ROWS; r++)
+    for (uint8_t c = 0; c < BB_COLS; c++)
+      if (bbBrick[r][c]) any = true;
+  if (!any) {
+    bbPhase = GP_CLEAR;
+    confettiBurst(80, 50);
+    updateBest(G_BRICK, bbScore);
+  }
+
+  if (bbHitFlash) bbHitFlash--;
+  partsUpdate();
+}
+
+static void bbDraw(void) {
+  fb.fillScreen(C_BG);
+  // subtle backdrop stripes
+  for (int16_t y = 14; y < SCREEN_H; y += 8) fb.drawFastHLine(0, y, SCREEN_W, RGB(13, 13, 26));
+
+  static const uint16_t rowCol[BB_ROWS] = { C_RED, C_ACCENT, C_GOLD, C_GREEN, C_CYAN };
+  for (uint8_t r = 0; r < BB_ROWS; r++) {
+    for (uint8_t c = 0; c < BB_COLS; c++) {
+      if (!bbBrick[r][c]) continue;
+      int16_t bx = (int16_t)(BB_BX + c * (BB_BW + 1));
+      int16_t by = (int16_t)(BB_BY + r * (BB_BH + 1));
+      uint16_t col = rowCol[r];
+      if (bbBrick[r][c] == 1 && bbLevel >= 2 && r < 2) {
+        // damaged look
+        col = (uint16_t)((col & 0xF7DE) >> 1);      // dimmed
+      }
+      if (bbHitFlash && bbFlashR == (int16_t)r && bbFlashC == (int16_t)c) col = 0xFFFF;
+      fb.fillRect(bx, by, BB_BW, BB_BH, col);
+      fb.fillRect(bx, by, BB_BW, 2, RGB(255, 255, 255));
+      fb.fillRect(bx, (int16_t)(by + BB_BH - 2), BB_BW, 2, RGB(40, 40, 60));
+      // damage crack
+      if (bbBrick[r][c] == 1 && bbLevel >= 2 && r < 2) {
+        fb.drawPixel((int16_t)(bx + 4), (int16_t)(by + 3), RGB(40, 40, 60));
+        fb.drawPixel((int16_t)(bx + 5), (int16_t)(by + 4), RGB(40, 40, 60));
+        fb.drawPixel((int16_t)(bx + 10), (int16_t)(by + 5), RGB(40, 40, 60));
+      }
+    }
+  }
+
+  // paddle
+  fb.fillRoundRect(bbPX, 116, 26, 5, 2, C_CYAN);
+  fb.fillRoundRect((int16_t)(bbPX + 2), 116, 22, 2, 1, RGB(170, 240, 255));
+
+  // ball (+ small motion trail)
+  int16_t bxp = (int16_t)(bbBX >> 3), byp = (int16_t)(bbBY >> 3);
+  if (!bbStuck) {
+    fb.fillRect((int16_t)(bxp - (bbVX > 0 ? 3 : -3)), (int16_t)(byp - (bbVY > 0 ? 3 : -3)), 3, 3, RGB(90, 90, 130));
+  }
+  fb.fillCircle((int16_t)(bxp + 2), (int16_t)(byp + 2), 3, 0xFFFF);
+  fb.drawPixel((int16_t)(bxp + 1), (int16_t)(byp + 1), RGB(200, 200, 220));
+  partsDraw();
+
+  hudDraw("BRICK BLAST", bbScore);
+  char lv[8];
+  snprintf(lv, sizeof(lv), "L%u", (unsigned)bbLevel);
+  textAt(66, 3, lv, C_CYAN, 1);
+  for (uint8_t i = 0; i < bbLives; i++) fb.fillCircle((int16_t)(124 + i * 9), 6, 3, C_PINK);
+
+  if (bbPhase == GP_READY) {
+    dimScreen(1);
+    panel(18, 36, 124, 56, C_PANEL, C_EDGE);
+    textCenter(42, "BRICK BLAST", C_ACCENT, 2);
+    textCenter(62, "L/R=MOVE PADDLE", C_TEXT, 1);
+    if ((millis() / 400) & 1) textCenter(70, "BTN=LAUNCH BALL", C_CYAN, 1);
+    textCenter(82, "CLEAR 3 LEVELS!", C_DIM, 1);
+  } else if (bbStuck && bbPhase == GP_PLAY) {
+    if ((millis() / 400) & 1) textCenter(96, "BTN=LAUNCH", C_GOLD, 1);
+  } else if (bbPhase == GP_CLEAR) {
+    dimScreen(2);
+    panel(24, 44, 112, 40, C_PANEL, C_GREEN);
+    textCenter(50, "STAGE CLEAR!", C_GREEN, 2);
+    if ((millis() / 400) & 1) textCenter(70, "PRESS=NEXT", C_CYAN, 1);
+  } else if (bbPhase == GP_WIN) {
+    dimScreen(2);
+    panel(16, 36, 128, 56, C_PANEL, C_GOLD);
+    textCenter(44, "BRICK MASTER!", C_GOLD, 2);
+    textAt(38, 64, "SCORE", C_DIM, 1);
+    numRight(124, 64, bbScore, 0xFFFF, 2);
+    if ((millis() / 400) & 1) textCenter(84, "PRESS=PLAY AGAIN", C_CYAN, 1);
+  } else if (bbPhase == GP_OVER) {
+    overOverlay("GAME OVER", bbScore, bestScore[G_BRICK], C_RED);
+  }
+}

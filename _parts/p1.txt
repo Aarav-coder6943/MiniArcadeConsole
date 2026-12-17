@@ -1,0 +1,333 @@
+// ============================================================================
+//  MiniArcadeConsole.ino
+//  ---------------------------------------------------------------------------
+//  A complete mini arcade console + animated idle pet for:
+//    * ESP32 DevKit V1 (Arduino framework)
+//    * 1.8" SPI TFT, 128x160, ST7735/ST7735S driver (black-tab variant)
+//    * 1 analog joystick module (VRX/VRY/SW)
+//
+//  Single self-contained sketch.  No Wi-Fi, no SD card, no PSRAM, no sound.
+//
+//  Libraries required (Arduino IDE Library Manager):
+//    - "Adafruit GFX Library"
+//    - "Adafruit ST7735 and ST7789 Library"   (pulls in Adafruit BusIO)
+//
+//  Rendering strategy:
+//    All drawing happens into a RAM framebuffer (160x128 RGB565 = 40960 bytes,
+//    comfortably within the ESP32's ~270 kB free heap/SRAM with Wi-Fi off).
+//    Each frame the finished image is pushed to the TFT in a single SPI burst,
+//    which gives flicker-free output.  No per-sprite background saving is
+//    needed and no large dynamic allocations are ever made.
+//
+//  Controls (whole firmware):
+//    Joystick ....... navigate / steer / aim
+//    Short press .... select / act / wake pet / restart after game over
+//    Long press  .... pause overlay in games (RESUME / EXIT TO MENU)
+// ============================================================================
+
+#include <Arduino.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ST7735.h>
+#include <Preferences.h>   // ESP32 NVS - used only to store best scores
+
+// ---------------------------------------------------------------------------
+//  The Arduino IDE preprocessor auto-generates forward prototypes for every
+//  function and injects them at the top of the sketch, *before* our struct
+//  definitions.  These forward declarations let that generated code compile.
+// ---------------------------------------------------------------------------
+struct FHPipe;    // game 1 - pipe segment
+struct NSState;   // game 2 - solver state
+struct Fighter;   // game 5 - combatant
+struct FpObs;     // game 7 - obstacle
+
+// ---------------------------------------------------------------------------
+//  1. HARDWARE PIN MAP  (fixed - matches the user's wiring)
+// ---------------------------------------------------------------------------
+//  TFT (hardware SPI - VSPI pins are fixed on the ESP32 DevKit V1)
+#define PIN_TFT_CS    5     // CS   -> GPIO 5
+#define PIN_TFT_DC    2     // DC/A0-> GPIO 2
+#define PIN_TFT_RST   4     // RES  -> GPIO 4
+//  SCK  -> GPIO 18  (hardware SPI, cannot be changed)
+//  MOSI -> GPIO 23  (hardware SPI, cannot be changed)
+//  VCC  -> 3.3V, GND -> GND, LED/BL -> 3.3V
+
+//  Joystick
+#define PIN_JOY_X     34    // VRX  (input-only ADC pin)
+#define PIN_JOY_Y     35    // VRY  (input-only ADC pin)
+#define PIN_JOY_SW    27    // SW   (active LOW, internal + module pull-up)
+
+// ---------------------------------------------------------------------------
+//  2. DISPLAY CONFIGURATION
+// ---------------------------------------------------------------------------
+//  The panel is 128x160 portrait natively.  Rotation 1 gives a 160x128
+//  landscape view, which suits every game much better.
+#define SCREEN_W      160
+#define SCREEN_H      128
+#define TFT_ROTATION  1
+
+//  Most 1.8" 128x160 ST7735S panels (the common "black tab" blue-header
+//  modules) initialise correctly with INITR_BLACKTAB.  If your screen shows
+//  garbled colours or a shifted image, change the next line to INITR_GREENTAB.
+//  (A 1-2 px coloured stripe at one edge is normal for these panels.)
+#define TFT_TAB_INIT  INITR_BLACKTAB
+
+//  SPI clock for the display.  40 MHz is fast (full-frame push ~8 ms) and
+//  reliable with the short Dupont wiring used here.
+#define TFT_SPI_HZ    40000000UL
+
+// ---------------------------------------------------------------------------
+//  3. TIMING
+// ---------------------------------------------------------------------------
+#define FRAME_MS        33        // ~30 FPS target for every state
+#define IDLE_TIMEOUT_MS 15000UL   // inactivity before the idle pet takes over
+
+// ---------------------------------------------------------------------------
+//  4. JOYSTICK CALIBRATION
+// ---------------------------------------------------------------------------
+#define JOY_ENG_COUNTS  110       // raw ADC counts to *engage* a direction
+#define JOY_REL_COUNTS  60        // raw ADC counts to *release* a direction
+#define JOY_FULL_SCALE  1800      // raw counts that count as full deflection
+#define BTN_DEBOUNCE_MS 30
+#define BTN_LONG_MS     900       // hold time that counts as a "long press"
+#define CAL_SAMPLES     96        // neutral calibration samples at boot
+
+//  Flip these if your joystick reports motion "backwards" for your mounting
+//  orientation.  Defaults: joystick RIGHT = higher VRX, joystick UP = lower VRY
+#define JOY_INVERT_X    0
+#define JOY_INVERT_Y    1
+
+// ---------------------------------------------------------------------------
+//  5. COLOUR PALETTE  (RGB565, restrained dark-arcade look)
+// ---------------------------------------------------------------------------
+#define RGB(r,g,b) ( (uint16_t)(((((r)&0xF8)<<8)|(((g)&0xFC)<<3)|((b)>>3))) )
+
+#define C_BLACK    RGB(0,0,0)
+#define C_BG       RGB(8,8,16)        // main background
+#define C_BG2      RGB(14,14,28)      // slightly lighter band
+#define C_PANEL    RGB(22,22,40)      // panel / row background
+#define C_PANEL2   RGB(32,32,56)      // panel highlight
+#define C_EDGE     RGB(60,60,100)     // panel border
+#define C_TEXT     RGB(228,228,240)   // primary text
+#define C_DIM      RGB(120,120,150)   // secondary text
+#define C_ACCENT   RGB(255,170,40)    // orange accent
+#define C_CYAN     RGB(60,220,255)    // selection cyan
+#define C_PINK     RGB(255,120,170)
+#define C_GREEN    RGB(90,230,120)
+#define C_RED      RGB(255,80,80)
+#define C_GOLD     RGB(255,215,70)
+#define C_PURPLE   RGB(170,110,255)
+#define C_BLUE     RGB(70,140,255)
+
+//  Pet palette.  Deliberately tiny: the companion is nothing but two glowing
+//  rounded-square eyes and a tiny smile on a pure black field.
+#define P_FACE     RGB(240,244,255)   // eye white (very slightly cool)
+#define P_PUPIL    RGB(10,10,18)      // pet pupil + the "open" mouth fill
+#define P_RIM      RGB(44,58,94)      // soft rim so the eye reads as glassy
+#define P_MOUTH    RGB(206,216,238)   // the tiny smile
+#define P_EYE      RGB(52,38,44)      // dark eye dot used by the game sprites
+
+// ---------------------------------------------------------------------------
+//  5b. HARDWARE SELF-TEST HELPERS
+// ---------------------------------------------------------------------------
+//  BTN_TEST_DOT   1 -> a 4x4 live indicator in the bottom-left corner of the
+//                      pet screen: dim = switch line idle, green = the
+//                      firmware can see the button being pressed.  Set to 0
+//                      once your wiring is confirmed.
+//  BTN_SERIAL_DBG 1 -> every button edge is echoed to the Serial Monitor
+//                      (115200 baud) as "[btn] PRESS t=..." / "... RELEASE".
+#define BTN_TEST_DOT   1
+#define BTN_SERIAL_DBG 1
+
+// ---------------------------------------------------------------------------
+//  6. FRAMEBUFFER  (single full-screen RGB565 buffer, no double buffering)
+// ---------------------------------------------------------------------------
+//  Memory:  160 * 128 * 2 = 40960 bytes, statically allocated.  This is well
+//  inside the ESP32's internal SRAM (~270 kB free heap after boot with no
+//  Wi-Fi) and is the only large buffer in the firmware.  It buys us
+//  flicker-free rendering with very simple game code.
+class FrameBuf : public Adafruit_GFX {
+public:
+  uint16_t px[SCREEN_W * SCREEN_H];
+
+  FrameBuf(void) : Adafruit_GFX(SCREEN_W, SCREEN_H) {}
+
+  void drawPixel(int16_t x, int16_t y, uint16_t color) override {
+    if ((x < 0) || (y < 0) || (x >= SCREEN_W) || (y >= SCREEN_H)) return;
+    px[(int32_t)y * SCREEN_W + x] = color;
+  }
+
+  void fillScreen(uint16_t color) override {
+    uint32_t n = (uint32_t)SCREEN_W * SCREEN_H;
+    uint16_t *p = px;
+    while (n--) *p++ = color;
+  }
+
+  void fillRect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t color) override {
+    if ((w <= 0) || (h <= 0)) return;
+    int16_t x1 = x, y1 = y, x2 = x + w - 1, y2 = y + h - 1;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > SCREEN_W - 1) x2 = SCREEN_W - 1;
+    if (y2 > SCREEN_H - 1) y2 = SCREEN_H - 1;
+    w = x2 - x1 + 1; h = y2 - y1 + 1;
+    if ((w <= 0) || (h <= 0)) return;
+    uint16_t *row = &px[(int32_t)y1 * SCREEN_W + x1];
+    while (h--) {
+      uint16_t *p = row;
+      int16_t n = w;
+      while (n--) *p++ = color;
+      row += SCREEN_W;
+    }
+  }
+
+  void drawFastHLine(int16_t x, int16_t y, int16_t w, uint16_t color) override {
+    fillRect(x, y, w, 1, color);
+  }
+  void drawFastVLine(int16_t x, int16_t y, int16_t h, uint16_t color) override {
+    fillRect(x, y, 1, h, color);
+  }
+};
+
+FrameBuf fb;
+Adafruit_ST7735 tft = Adafruit_ST7735(PIN_TFT_CS, PIN_TFT_DC, PIN_TFT_RST);
+Preferences prefs;
+
+//  Push the finished framebuffer to the TFT in one bulk SPI burst.
+//  On ESP32 hardware SPI, writePixels() endian-swaps on the fly (it does NOT
+//  modify our buffer) and moves data in DMA-sized chunks: a full 160x128
+//  frame takes roughly 8-10 ms at 40 MHz, which is flicker-free in practice.
+static void present(void) {
+  tft.startWrite();
+  tft.setAddrWindow(0, 0, SCREEN_W, SCREEN_H);
+  tft.writePixels(fb.px, (uint32_t)SCREEN_W * SCREEN_H);
+  tft.endWrite();
+}
+
+// ---------------------------------------------------------------------------
+//  7. SMALL SHARED HELPERS
+// ---------------------------------------------------------------------------
+static uint16_t rnd(uint16_t n) {           // 0 .. n-1, hardware RNG
+  return (uint16_t)(esp_random() % (n ? n : 1));
+}
+static int16_t clampi(int16_t v, int16_t lo, int16_t hi) {
+  return (v < lo) ? lo : (v > hi ? hi : v);
+}
+
+// ---------------------------------------------------------------------------
+//  8. JOYSTICK INPUT SYSTEM  (shared by every state / game)
+// ---------------------------------------------------------------------------
+//  * automatic neutral calibration at start-up
+//  * hysteresis + dead zone on both axes
+//  * debounced button with short-press / long-press / release events
+//  * edge-triggered directions so one flick never repeats,
+//    plus "held" state so the menu can implement auto-repeat itself
+struct Input {
+  int16_t  rawX = 2048, rawY = 2048;   // latest raw ADC readings
+  int16_t  cx   = 2048, cy   = 2048;   // calibrated neutral centre
+  int16_t  ax   = 0,    ay   = 0;      // analogue deflection, -127..127
+  int8_t   dirX = 0,    dirY = 0;      // digital direction (hysteresis)
+  int8_t   edgeX = 0,   edgeY = 0;     // newly engaged this poll (-1/0/+1)
+  bool     btn = false;                // debounced button state (true = held)
+  bool     press = false;              // button went down this poll
+  bool     release = false;            // button came up this poll
+  bool     shortPress = false;         // clean short press (< BTN_LONG_MS)
+  bool     longPress = false;          // fired once when held >= BTN_LONG_MS
+  bool     lvlHigh = true;             // raw switch line level (true = HIGH)
+  bool     activeHigh = false;         // polarity, auto-detected during boot
+  // internals
+  bool     rawBtn = false, stableBtn = false, longFired = false;
+  uint32_t dbTime = 0, pressT = 0;
+};
+Input J;
+
+static int8_t applyHyst(int16_t v, int8_t prev) {
+  int16_t a = (v < 0) ? -v : v;
+  if (a < JOY_REL_COUNTS) return 0;
+  int8_t s = (v > 0) ? 1 : -1;
+  if (prev == s) return s;
+  if (a < JOY_ENG_COUNTS) return 0;
+  return s;
+}
+
+//  Poll the joystick.  Called every loop iteration (not every frame) so the
+//  button always feels immediate.
+static void inputPoll(void) {
+  uint32_t now = millis();
+
+  J.rawX = analogRead(PIN_JOY_X);
+  J.rawY = analogRead(PIN_JOY_Y);
+
+  int16_t dx = J.rawX - J.cx;
+  int16_t dy = J.rawY - J.cy;
+#if JOY_INVERT_X
+  dx = -dx;
+#endif
+#if JOY_INVERT_Y
+  dy = -dy;
+#endif
+  // analogue deflection, clamped to +-127
+  int32_t sx = ((int32_t)dx * 127) / JOY_FULL_SCALE;
+  int32_t sy = ((int32_t)dy * 127) / JOY_FULL_SCALE;
+  J.ax = (int16_t)clampi((int16_t)sx, -127, 127);
+  J.ay = (int16_t)clampi((int16_t)sy, -127, 127);
+
+  int8_t prevX = J.dirX, prevY = J.dirY;
+  J.dirX = applyHyst(dx, prevX);   // +1 = right, -1 = left
+  J.dirY = applyHyst(dy, prevY);   // +1 = down,  -1 = up
+  J.edgeX = (J.dirX && (J.dirX != prevX)) ? J.dirX : 0;
+  J.edgeY = (J.dirY && (J.dirY != prevY)) ? J.dirY : 0;
+
+  // ---- button: debounce + short/long press classification ----
+  //  Polarity: a normal KY-023 pulls SW to GND when pressed (active LOW, the
+  //  internal pull-up is the only resistor needed).  A few clone modules ship
+  //  with a pull-down and switch SW up to VCC instead; the boot animation
+  //  detects that case and flips J.activeHigh, so no code edit is required.
+  J.press = J.release = J.shortPress = J.longPress = false;
+  bool lvl = (digitalRead(PIN_JOY_SW) == HIGH);   // raw electrical level
+  J.lvlHigh = lvl;
+  bool rb = J.activeHigh ? lvl : !lvl;            // logical "pressed"
+  if (rb != J.rawBtn) { J.rawBtn = rb; J.dbTime = now; }
+  if ((now - J.dbTime) >= BTN_DEBOUNCE_MS && J.stableBtn != J.rawBtn) {
+    J.stableBtn = J.rawBtn;
+    J.btn = J.rawBtn;
+    if (J.btn) { J.press = true; J.pressT = now; J.longFired = false; }
+    else {
+      J.release = true;
+      if (!J.longFired && (now - J.pressT) < BTN_LONG_MS) J.shortPress = true;
+    }
+#if BTN_SERIAL_DBG
+    Serial.printf("[btn] %s  t=%lu ms  (SW pin reads %s)\n",
+                  J.btn ? "PRESS  " : "RELEASE",
+                  (unsigned long)now, lvl ? "HIGH" : "LOW");
+#endif
+  }
+  if (J.btn && !J.longFired && (now - J.pressT) >= BTN_LONG_MS) {
+    J.longPress = true;
+    J.longFired = true;
+  }
+}
+
+//  True when the user did something worth resetting the idle timer for.
+//  Deliberately ignores analogue noise (only edge events count).
+static bool inputMeaningful(void) {
+  return (J.edgeX || J.edgeY || J.press || J.release ||
+          J.shortPress || J.longPress) ? true : false;
+}
+
+//  Non-blocking neutral calibration performed during the boot animation.
+static void inputCalibrateStart(void) {
+  J.cx = 2048; J.cy = 2048;
+}
+static void inputCalibrateSample(uint32_t *accX, uint32_t *accY, uint16_t n) {
+  *accX += analogRead(PIN_JOY_X);
+  *accY += analogRead(PIN_JOY_Y);
+}
+static void inputCalibrateFinish(uint32_t accX, uint32_t accY, uint16_t n) {
+  if (n == 0) return;
+  int32_t cx = (int32_t)(accX / n);
+  int32_t cy = (int32_t)(accY / n);
+  // sanity: a sane neutral sits comfortably inside the ADC range
+  if (cx > 700 && cx < 3400) J.cx = (int16_t)cx;
+  if (cy > 700 && cy < 3400) J.cy = (int16_t)cy;
+}

@@ -1,0 +1,344 @@
+// ============================================================================
+//  PART 3 - Game catalogue, boot animation, launcher menu, transitions
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+//  12. GAME CATALOGUE
+// ---------------------------------------------------------------------------
+enum GameId : uint8_t {
+  G_SKY = 0, G_NUT, G_QUEST, G_RACE, G_BRAWL,
+  G_SPACE, G_FLIP, G_BRICK, G_CRYPT, G_2048,
+  GAME_COUNT
+};
+
+struct GameInfo { const char *name; const char *cat; const char *hint; };
+const GameInfo gameInfo[GAME_COUNT] = {
+  { "SKY HOPPER",  "ARCADE",    "BTN=FLAP"        },  // flappy-style
+  { "NUT SORT",    "PUZZLE",    "BTN=GRAB/PUT"    },  // colour-match puzzle
+  { "TINY QUEST",  "PLATFORM",  "BTN/UP=JUMP"     },  // platformer
+  { "TURBO RUSH",  "RACING",    "UP=GAS DOWN=BRK" },  // top-down racing
+  { "PIXEL BRAWL", "FIGHTING",  "BTN=ATTACK"      },  // mini fighter
+  { "NOVA STRIKE", "SHOOTER",   "BTN=FIRE"        },  // space shooter
+  { "FLIP DROP",   "ARCADE",    "BTN=FLIP GRAVITY"},  // gravity flip
+  { "BRICK BLAST", "ARCADE",    "BTN=LAUNCH BALL" },  // brick breaker
+  { "CRYPT DASH",  "ADVENTURE", "BTN=USE DOOR"    },  // dungeon escape
+  { "2048",        "PUZZLE",    "BTN=RESTART"     }   // 2048
+};
+
+uint16_t bestScore[GAME_COUNT];   // session best (loaded/saved via NVS)
+
+// ---------------------------------------------------------------------------
+//  13. GLOBAL TIMING / TRANSITION STATE
+// ---------------------------------------------------------------------------
+uint32_t lastActivity = 0;        // last meaningful joystick interaction
+uint32_t wipeT = 0;               // state-transition wipe start time
+static void markActivity(void) { lastActivity = millis(); }
+
+//  Diagonal-ish closing/opening bars drawn on top of any state for ~250 ms.
+static void drawWipe(void) {
+  uint32_t t = millis() - wipeT;
+  if (t > 250) return;
+  int16_t w = (int16_t)(80 - (t * 80) / 250);
+  if (w > 0) {
+    fb.fillRect(0, 0, w, SCREEN_H, C_BLACK);
+    fb.fillRect(SCREEN_W - w, 0, w, SCREEN_H, C_BLACK);
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  14. BOOT ANIMATION  (also finishes joystick calibration, non-blocking)
+// ---------------------------------------------------------------------------
+static const char BOOT_TITLE[] = "MINI ARCADE";
+uint32_t bootT = 0;
+uint32_t calAccX = 0, calAccY = 0;
+uint16_t calN = 0;
+uint32_t calLast = 0;
+//  joystick switch polarity self test (both levels seen => normal active LOW)
+bool swLowSeen = false, swHighSeen = false;
+
+void bootUpdateAndDraw(void) {
+  // collect calibration samples every 4 ms for ~400 ms
+  if (calN < CAL_SAMPLES && (millis() - calLast) >= 4) {
+    calLast = millis();
+    inputCalibrateSample(&calAccX, &calAccY, calN);
+    calN++;
+    if (calN == CAL_SAMPLES) inputCalibrateFinish(calAccX, calAccY, calN);
+  }
+
+  // switch polarity self test: remember every level the SW pin showed during
+  // boot.  A healthy KY-023 shows only HIGH while idle (internal pull-up).
+  if (digitalRead(PIN_JOY_SW) == LOW) swLowSeen = true; else swHighSeen = true;
+
+  uint32_t t = millis() - bootT;
+  fb.fillScreen(C_BG);
+
+  // subtle grid backdrop
+  for (int16_t x = 0; x < SCREEN_W; x += 16) fb.drawFastVLine(x, 0, SCREEN_H, RGB(14, 14, 30));
+  for (int16_t y = 0; y < SCREEN_H; y += 16) fb.drawFastHLine(0, y, SCREEN_W, RGB(14, 14, 30));
+
+  // phase A: title types itself in, one letter every 85 ms
+  uint8_t shown = (uint8_t)((t / 85) + 1);
+  if (shown > 11) shown = 11;
+  char buf[13];
+  memcpy(buf, BOOT_TITLE, shown);
+  buf[shown] = 0;
+  textCenter(36, buf, C_ACCENT, 2);
+  textCenter(56, "ARCADE SYSTEM v1", RGB(70, 70, 110), 1);
+
+  // phase B: progress bar (600..1900 ms)
+  int16_t pw = 0;
+  if (t > 600) {
+    pw = (int16_t)(((t > 1900) ? 1900 : t) - 600);
+    pw = (int16_t)((pw * 116) / 1300);
+  }
+  fb.drawRect(21, 72, 118, 8, C_EDGE);
+  if (pw > 0) {
+    fb.fillRect(23, 74, pw, 4, C_CYAN);
+    fb.drawPixel((int16_t)(23 + pw), 75, 0xFFFF);
+  }
+
+  // phase C: the companion's face rises into view (1900..2800 ms)
+  if (t > 1900) {
+    int16_t ph = (int16_t)((t - 1900) / 20);          // 0 .. 47
+    if (ph > 32) ph = 32;
+    int16_t d = (int16_t)(32 - ph);
+    int16_t py = (int16_t)(100 + (d * d) / 10);       // eases up to y = 100
+    if (py > 150) py = 150;
+    int16_t eh = 16;
+    if (ph >= 27 && ph < 30) eh = 5;                  // tiny squash on landing
+    petEye((int16_t)(80 - PET_EYE_SEP), py, eh, false);
+    petEye((int16_t)(80 + PET_EYE_SEP), py, eh, false);
+    // the same 5x2 tiny smile the pet screen uses
+    fb.drawPixel(78, (int16_t)(py + 12), P_MOUTH);
+    fb.drawPixel(79, (int16_t)(py + 13), P_MOUTH);
+    fb.drawPixel(80, (int16_t)(py + 13), P_MOUTH);
+    fb.drawPixel(81, (int16_t)(py + 13), P_MOUTH);
+    fb.drawPixel(82, (int16_t)(py + 12), P_MOUTH);
+    if (t > 2450 && ((millis() / 200) & 1)) drawSparkS(110, (int16_t)(py - 12), C_GOLD);
+  }
+
+  if (t > 2850) {
+    // Polarity decision.  A clone joystick module that pulls SW *down* at
+    // rest and switches it up to VCC needs the opposite logic level; detect
+    // it here instead of asking the user to edit code.  (A SW wire shorted
+    // straight to GND looks identical - the green/dim indicator dot and the
+    // "SW STUCK? CHECK WIRING" banner on the pet screen expose that.)
+    if (swLowSeen && !swHighSeen) J.activeHigh = true;
+    Serial.printf("[boot] joystick SW polarity: %s  (low=%d high=%d)\n",
+                  J.activeHigh ? "ACTIVE-HIGH" : "ACTIVE-LOW",
+                  (int)swLowSeen, (int)swHighSeen);
+    enterPet(false);   // hand over to the companion screen
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  15. LAUNCHER MENU
+// ---------------------------------------------------------------------------
+#define MENU_ROWS 5
+uint8_t  menuSel = 0;
+uint8_t  menuTop = 0;         // first visible row
+int16_t  menuHiY = 18;        // animated highlight Y
+//  Select is disarmed until the joystick button has been seen released once,
+//  so the very press that woke the pet (or exited a game) can never also
+//  launch whatever happens to be highlighted.
+bool menuArmed = false;
+
+static int8_t menuNavRepeat(void) {           // edge + auto-repeat helper
+  static int8_t repDir = 0;
+  static uint32_t repT = 0;
+  int8_t d = 0;
+  if (J.edgeY) { d = J.edgeY; repDir = d; repT = millis() + 400; }
+  else if (J.dirY && repDir == J.dirY && (int32_t)(millis() - repT) >= 0) {
+    d = J.dirY; repT = millis() + 115;
+  }
+  if (!J.dirY) repDir = 0;
+  return d;
+}
+
+//  Small procedural preview icon for each game, drawn around (cx, cy).
+static void drawGameIcon(uint8_t id, int16_t cx, int16_t cy) {
+  switch (id) {
+    case G_SKY:   // bird + pipe + cloud
+      fb.fillCircle((int16_t)(cx - 8), (int16_t)(cy - 2), 5, C_GOLD);
+      fb.drawCircle((int16_t)(cx - 8), (int16_t)(cy - 2), 5, RGB(160, 110, 0));
+      fb.drawPixel((int16_t)(cx - 6), (int16_t)(cy - 4), P_EYE);
+      fb.fillTriangle((int16_t)(cx - 2), (int16_t)(cy - 3), (int16_t)(cx - 2), (int16_t)(cy + 1),
+                      (int16_t)(cx + 3), (int16_t)(cy - 1), C_ACCENT);
+      fb.fillRect((int16_t)(cx + 9), (int16_t)(cy - 16), 6, 12, C_GREEN);
+      fb.fillRect((int16_t)(cx + 8), (int16_t)(cy - 16), 8, 3, RGB(60, 180, 80));
+      fb.fillRect((int16_t)(cx + 9), (int16_t)(cy + 6), 6, 10, C_GREEN);
+      fb.fillCircle((int16_t)(cx - 14), (int16_t)(cy - 11), 3, RGB(90, 90, 130));
+      fb.fillCircle((int16_t)(cx - 10), (int16_t)(cy - 11), 4, RGB(90, 90, 130));
+      break;
+    case G_NUT: {  // bolt with stacked coloured nuts
+      fb.fillRect((int16_t)(cx - 2), (int16_t)(cy - 14), 5, 28, RGB(150, 150, 170));
+      static const uint16_t cols[3] = { C_RED, C_CYAN, C_GOLD };
+      for (uint8_t i = 0; i < 3; i++) {
+        int16_t y = (int16_t)(cy + 8 - i * 9);
+        fb.fillRoundRect((int16_t)(cx - 11), y, 22, 7, 3, cols[i]);
+        fb.fillRoundRect((int16_t)(cx - 11), y, 22, 7, 3, cols[i]);
+        fb.fillRect((int16_t)(cx - 1), (int16_t)(y + 1), 3, 5, C_BG);
+      }
+      break;
+    }
+    case G_QUEST:  // flag on a block
+      fb.fillRect((int16_t)(cx - 16), (int16_t)(cy + 6), 32, 8, RGB(130, 80, 40));
+      fb.fillRect((int16_t)(cx - 16), (int16_t)(cy + 6), 32, 3, C_GREEN);
+      fb.fillRect((int16_t)(cx + 6), (int16_t)(cy - 12), 2, 18, C_TEXT);
+      fb.fillTriangle((int16_t)(cx + 8), (int16_t)(cy - 12), (int16_t)(cx + 8), (int16_t)(cy - 6),
+                      (int16_t)(cx + 17), (int16_t)(cy - 9), C_RED);
+      fb.fillRect((int16_t)(cx - 12), (int16_t)(cy - 4), 7, 8, C_CYAN);
+      fb.drawPixel((int16_t)(cx - 6), (int16_t)(cy - 2), P_EYE);
+      break;
+    case G_RACE:   // top-down car
+      fb.fillRoundRect((int16_t)(cx - 7), (int16_t)(cy - 13), 14, 26, 4, C_RED);
+      fb.fillRoundRect((int16_t)(cx - 5), (int16_t)(cy - 8), 10, 8, 2, RGB(160, 220, 255));
+      fb.fillRoundRect((int16_t)(cx - 5), (int16_t)(cy + 3), 10, 5, 2, RGB(160, 220, 255));
+      fb.fillRect((int16_t)(cx - 9), (int16_t)(cy - 10), 2, 5, C_TEXT);
+      fb.fillRect((int16_t)(cx + 7), (int16_t)(cy - 10), 2, 5, C_TEXT);
+      fb.fillRect((int16_t)(cx - 9), (int16_t)(cy + 6), 2, 5, C_TEXT);
+      fb.fillRect((int16_t)(cx + 7), (int16_t)(cy + 6), 2, 5, C_TEXT);
+      break;
+    case G_BRAWL:  // two gloves
+      fb.fillCircle((int16_t)(cx - 8), (int16_t)(cy), 7, C_CYAN);
+      fb.fillCircle((int16_t)(cx + 8), (int16_t)(cy), 7, C_RED);
+      fb.fillRect((int16_t)(cx - 11), (int16_t)(cy + 5), 6, 4, RGB(40, 120, 160));
+      fb.fillRect((int16_t)(cx + 5), (int16_t)(cy + 5), 6, 4, RGB(160, 40, 40));
+      fb.drawPixel((int16_t)(cx), (int16_t)(cy - 10), C_GOLD);
+      break;
+    case G_SPACE:  // ship + stars
+      fb.fillTriangle((int16_t)(cx - 9), (int16_t)(cy + 10), (int16_t)(cx + 9), (int16_t)(cy + 10),
+                      (int16_t)(cx), (int16_t)(cy - 12), C_CYAN);
+      fb.fillTriangle((int16_t)(cx - 3), (int16_t)(cy + 10), (int16_t)(cx + 3), (int16_t)(cy + 10),
+                      (int16_t)(cx), (int16_t)(cy + 2), C_RED);
+      fb.drawPixel((int16_t)(cx - 13), (int16_t)(cy - 10), 0xFFFF);
+      fb.drawPixel((int16_t)(cx + 12), (int16_t)(cy - 4), 0xFFFF);
+      fb.drawPixel((int16_t)(cx - 11), (int16_t)(cy + 4), C_GOLD);
+      fb.fillCircle((int16_t)(cx + 12), (int16_t)(cy - 12), 2, C_PURPLE);
+      break;
+    case G_FLIP:   // up/down arrows around a block
+      fb.fillRect((int16_t)(cx - 6), (int16_t)(cy - 4), 12, 8, RGB(120, 120, 150));
+      fb.fillTriangle((int16_t)(cx), (int16_t)(cy - 16), (int16_t)(cx - 6), (int16_t)(cy - 8),
+                      (int16_t)(cx + 6), (int16_t)(cy - 8), C_CYAN);
+      fb.fillTriangle((int16_t)(cx), (int16_t)(cy + 16), (int16_t)(cx - 6), (int16_t)(cy + 8),
+                      (int16_t)(cx + 6), (int16_t)(cy + 8), C_PINK);
+      break;
+    case G_BRICK:  // bricks + ball + paddle
+      for (uint8_t r = 0; r < 3; r++)
+        for (uint8_t c = 0; c < 3; c++)
+          fb.fillRect((int16_t)(cx - 15 + (int16_t)c * 11), (int16_t)(cy - 14 + (int16_t)r * 7),
+                      10, 6, (r & 1) ? C_ACCENT : C_PINK);
+      fb.fillCircle((int16_t)(cx + 2), (int16_t)(cy + 6), 2, 0xFFFF);
+      fb.fillRect((int16_t)(cx - 8), (int16_t)(cy + 13), 16, 3, C_CYAN);
+      break;
+    case G_CRYPT:  // key + door
+      fb.fillRect((int16_t)(cx - 14), (int16_t)(cy - 12), 14, 26, RGB(70, 70, 100));
+      fb.fillRect((int16_t)(cx - 11), (int16_t)(cy - 8), 8, 20, RGB(30, 30, 50));
+      fb.fillCircle((int16_t)(cx + 8), (int16_t)(cy - 6), 4, C_GOLD);
+      fb.fillRect((int16_t)(cx + 7), (int16_t)(cy - 3), 2, 9, C_GOLD);
+      fb.fillRect((int16_t)(cx + 7), (int16_t)(cy + 3), 4, 2, C_GOLD);
+      fb.fillRect((int16_t)(cx + 7), (int16_t)(cy + 6), 3, 2, C_GOLD);
+      break;
+    case G_2048: { // tile with number
+      fb.fillRoundRect((int16_t)(cx - 15), (int16_t)(cy - 15), 30, 30, 4, C_ACCENT);
+      fb.drawRoundRect((int16_t)(cx - 15), (int16_t)(cy - 15), 30, 30, 4, RGB(255, 230, 160));
+      textCenterX(cx, (int16_t)(cy - 4), "2048", RGB(40, 20, 0), 2);
+      break;
+    }
+  }
+}
+
+void menuDraw(void) {
+  fb.fillScreen(C_BG);
+
+  // title bar
+  fb.fillRect(0, 0, SCREEN_W, 16, C_PANEL2);
+  fb.fillRect(0, 15, SCREEN_W, 1, C_ACCENT);
+  textAt(4, 4, "PIXEL ARCADE", C_ACCENT, 1);
+  textAt(110, 4, "10 GAMES", C_DIM, 1);
+  // little blinking power dot
+  if ((millis() / 400) & 1) fb.fillCircle(154, 8, 2, C_GREEN);
+
+  // keep selection in view
+  if (menuSel < menuTop) menuTop = menuSel;
+  if (menuSel >= menuTop + MENU_ROWS) menuTop = (uint8_t)(menuSel - MENU_ROWS + 1);
+
+  // ---- left: game list ----
+  for (uint8_t i = 0; i < MENU_ROWS; i++) {
+    uint8_t idx = (uint8_t)(menuTop + i);
+    if (idx >= GAME_COUNT) break;
+    int16_t y = (int16_t)(18 + i * 17);
+    bool sel = (idx == menuSel);
+    if (sel) {
+      fb.fillRoundRect(1, y, 101, 15, 3, C_PANEL2);
+      fb.fillRoundRect(1, y, 3, 15, 1, C_CYAN);
+    }
+    // index number
+    char nb[3];
+    snprintf(nb, sizeof(nb), "%u", (unsigned)(idx + 1));
+    textAt(8, (int16_t)(y + 4), nb, sel ? C_CYAN : RGB(70, 70, 110), 1);
+    textAt(20, (int16_t)(y + 4), gameInfo[idx].name, sel ? 0xFFFF : C_TEXT, 1);
+    if (bestScore[idx] && !sel) {
+      textAt(88, (int16_t)(y + 4), "*", C_GOLD, 1);   // "has a best score"
+    }
+  }
+  // scroll indicator
+  if (menuTop > 0) textAt(96, 18, "^", C_DIM, 1);
+  if (menuTop + MENU_ROWS < GAME_COUNT) textAt(96, 96, "v", C_DIM, 1);
+
+  // animated highlight frame around the selected row
+  int16_t targetY = (int16_t)(18 + (menuSel - menuTop) * 17);
+  if (menuHiY < targetY) menuHiY++; else if (menuHiY > targetY) menuHiY--;
+  fb.drawRoundRect(1, menuHiY, 101, 15, 3, C_CYAN);
+
+  // ---- right: preview panel ----
+  panel(105, 18, 53, 88, C_PANEL, C_EDGE);
+  int16_t iy = (int16_t)(((millis() / 400) & 1) ? 0 : -2);   // gentle bob
+  drawGameIcon(menuSel, 131, (int16_t)(42 + iy));
+  fb.drawFastHLine(111, 62, 41, C_EDGE);
+  textCenterX(131, 66, gameInfo[menuSel].cat, C_CYAN, 1);
+  if (bestScore[menuSel]) {
+    textCenterX(131, 78, "BEST", C_DIM, 1);
+    char b[8];
+    snprintf(b, sizeof(b), "%u", (unsigned)bestScore[menuSel]);
+    textCenterX(131, 88, b, C_GOLD, 1);
+  } else {
+    textCenterX(131, 78, "NO BEST", RGB(80, 80, 120), 1);
+    textCenterX(131, 88, "YET", RGB(80, 80, 120), 1);
+  }
+
+  // ---- bottom hint bar ----
+  fb.fillRect(0, 108, SCREEN_W, 20, C_PANEL);
+  fb.fillRect(0, 108, SCREEN_W, 1, C_EDGE);
+  textAt(4, 111, gameInfo[menuSel].hint, C_ACCENT, 1);
+  if ((millis() / 500) & 1) textAt(4, 120, "PRESS=PLAY  HOLD IN GAME=PAUSE", C_DIM, 1);
+  else                     textAt(4, 120, "UP/DOWN=LIST  L/R=JUMP 5", C_DIM, 1);
+}
+
+void menuUpdate(void) {
+  // navigation
+  int8_t d = menuNavRepeat();
+  if (d) {
+    markActivity();
+    int16_t s = (int16_t)menuSel + d;
+    if (s < 0) s = GAME_COUNT - 1;
+    if (s >= GAME_COUNT) s = 0;
+    menuSel = (uint8_t)s;
+  }
+  if (J.edgeX) {                     // left/right jump by half a page
+    markActivity();
+    int16_t s = (int16_t)menuSel + (J.edgeX > 0 ? 5 : -5);
+    if (s < 0) s = 0;
+    if (s >= GAME_COUNT) s = GAME_COUNT - 1;
+    menuSel = (uint8_t)s;
+  }
+  if (J.shortPress) {
+    if (!menuArmed) { menuArmed = true; markActivity(); return; }
+    markActivity();
+    gameLaunch(menuSel);
+    return;
+  }
+  if (!J.btn) menuArmed = true;   // button up: next press selects a game
+  // idle timeout -> back to the companion
+  if ((millis() - lastActivity) >= IDLE_TIMEOUT_MS) enterPet(true);
+}

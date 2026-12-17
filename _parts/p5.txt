@@ -1,0 +1,615 @@
+// ============================================================================
+//  PART 5 - GAME 3 "TINY QUEST" (platformer) + GAME 4 "TURBO RUSH" (racing)
+// ============================================================================
+
+// ===========================================================================
+//  GAME 3 - TINY QUEST   (original 8-bit style side-scrolling platformer)
+//    * run / variable-height jump (button or UP), coyote time + jump buffer
+//    * 3 hand-designed tile-map levels, camera scrolling
+//    * coins, patrolling enemies (stomp to kill), spikes, finish flag
+//    * lives, score, level progression, victory screen
+//  Map legend:  '#' ground   'B' block   'o' coin   'e' enemy
+//               'p' player   'F' finish  '^' spikes  '.' empty
+//  Rows are written as ten-character chunks so the grid stays readable;
+//  the loader copies them into a bounds-checked RAM map (pad with '.').
+// ===========================================================================
+#define PT_TILE 8
+#define PT_ROWS 14
+#define PT_MAXW 64
+#define PT_EN   4
+#define PT_COIN 24
+
+struct PlatLv { uint8_t w; const char *rows[PT_ROWS]; };
+
+const PlatLv ptLv[3] = {
+  /* ---------------- LEVEL 1 : 60 tiles wide ---------------- */
+  { 60, {
+    ".........." ".........." ".........." ".........." ".........." "..........",
+    ".........." ".........." ".........." ".........." ".........." "..........",
+    ".........." ".........." ".........." ".........." ".........." "..........",
+    ".........." ".........." ".........." ".........." ".........." "..........",
+    ".........." ".........." ".........." ".........." ".........." "..........",
+    ".........." ".........." ".........." ".........." ".........." "..........",
+    ".........." ".........." ".........." ".........." ".........." "..........",
+    ".........." ".........." ".........." ".........." ".........." "..........",
+    ".........." ".........." ".........." ".........." ".........." "..........",
+    ".........." ".oo.....oo" ".........." ".........." ".oo......." "...oo.....",
+    ".........." "BBBB...BBB" "BB........" ".........." "BBBB......" "..BBBB....",
+    "..p......." ".........." "........e." ".........." "......e..." ".......F..",
+    "##########" "########.." ".#########" "###...####" "#######..#" "##########",
+    "##########" "########.." ".#########" "###...####" "#######..#" "##########" } },
+  /* ---------------- LEVEL 2 : 64 tiles wide ---------------- */
+  { 64, {
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." "...oooo..." ".........." ".........." ".........." ".........." "....",
+    ".........." "..BBBBBB.." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." "....ooo..." ".........." ".........." "..ooo....." "....",
+    ".........." "BB........" "...BBBBB.." ".........." "........BB" "BBB......." "....",
+    "..p.....BB" "BB........" ".........." "^^....e..." ".........." "e......e.." ".F..",
+    "##########" "##########" "####...###" "##########" "####..####" "##########" "####",
+    "##########" "##########" "####...###" "##########" "####..####" "##########" "####" } },
+  /* ---------------- LEVEL 3 : 64 tiles wide ---------------- */
+  { 64, {
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." ".........." ".........." ".........." ".........." ".........." "....",
+    ".........." "....ooo..." "........oo" "o........." "..ooo....." "........oo" "....",
+    ".........." "...BBBBB.." ".......BBB" "BB........" ".BBBBB...." ".........." "....",
+    "..p......." ".........." "^^^..e...." ".......e.." ".........." "^^^...e..." ".F..",
+    "##########" "####...###" "########.." ".#########" "##...#####" "##########" "####",
+    "##########" "####...###" "########.." ".#########" "##...#####" "##########" "####" } }
+};
+
+//  Bounds-checked RAM copy of the active level map (14 * 64 = 896 bytes).
+char ptMap[PT_ROWS][PT_MAXW];
+
+uint8_t  ptPhase = GP_READY;
+uint8_t  ptLevel = 0;
+uint8_t  ptLives = 3;
+uint16_t ptScore = 0;
+uint8_t  ptW = 60;
+int16_t  ptPx = 16, ptPy = 80;
+int8_t   ptVx = 0, ptVy = 0;
+bool     ptOnGround = false, ptFace = true, ptJumpCut = false;
+uint8_t  ptAnim = 0, ptCoyote = 0, ptJumpBuf = 0, ptDeadT = 0;
+int16_t  ptCam = 0, ptFx = 0, ptFy = 0;
+struct PtEnemy { int16_t x, y; int8_t dir; bool alive; };
+PtEnemy ptEn[PT_EN];
+uint8_t ptEnN = 0;
+struct PtCoin { int16_t x, y; bool alive; };
+PtCoin ptCoinA[PT_COIN];
+uint8_t ptCoinN = 0;
+
+static char ptTile(int16_t tx, int16_t ty) {
+  if (tx < 0) return '#';                 // solid wall at level start
+  if (tx >= ptW) return '#';              // solid wall at level end
+  if (ty < 0) return '.';                 // open sky
+  if (ty >= PT_ROWS) return '.';          // open pit (fall = death)
+  return ptMap[ty][tx];
+}
+static bool ptSolid(int16_t tx, int16_t ty) {
+  char c = ptTile(tx, ty);
+  return (c == '#' || c == 'B');
+}
+
+static void ptLoadLevel(uint8_t lvl) {
+  ptW = ptLv[lvl].w;
+  // bounds-checked copy: short rows pad with '.', long rows truncate
+  for (uint8_t y = 0; y < PT_ROWS; y++) {
+    const char *src = ptLv[lvl].rows[y];
+    for (uint8_t x = 0; x < PT_MAXW; x++) {
+      char c = (x < ptW) ? src[x] : '.';
+      if (c == 0) c = '.';
+      ptMap[y][x] = c;
+    }
+  }
+  ptEnN = 0; ptCoinN = 0;
+  ptPx = 16; ptPy = 80; ptVx = 0; ptVy = 0;
+  ptDeadT = 0; ptJumpBuf = 0; ptCoyote = 0;
+  for (uint8_t y = 0; y < PT_ROWS; y++) {
+    for (uint8_t x = 0; x < ptW; x++) {
+      char c = ptMap[y][x];
+      int16_t sx = (int16_t)(x * PT_TILE);
+      int16_t sy = (int16_t)(12 + y * PT_TILE);
+      if (c == 'p') { ptPx = sx; ptPy = (int16_t)(sy + 8); }
+      else if (c == 'F') { ptFx = sx; ptFy = sy; }
+      else if (c == 'e' && ptEnN < PT_EN) {
+        ptEn[ptEnN].x = sx; ptEn[ptEnN].y = sy; ptEn[ptEnN].dir = -1;
+        ptEn[ptEnN].alive = true; ptEnN++;
+      } else if (c == 'o' && ptCoinN < PT_COIN) {
+        ptCoinA[ptCoinN].x = (int16_t)(sx + 4); ptCoinA[ptCoinN].y = (int16_t)(sy + 4);
+        ptCoinA[ptCoinN].alive = true; ptCoinN++;
+      }
+    }
+  }
+}
+
+static void ptInit(void) {
+  ptLevel = 0; ptLives = 3; ptScore = 0;
+  partsClear();
+  ptLoadLevel(0);
+  ptPhase = GP_READY;
+}
+
+static bool ptOverlap(int16_t ax, int16_t ay, int16_t aw, int16_t ah,
+                      int16_t bx, int16_t by, int16_t bw, int16_t bh) {
+  return (ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by);
+}
+
+static void ptKillPlayer(void) {
+  if (ptPhase != GP_PLAY) return;
+  ptPhase = GP_DEAD; ptDeadT = 0; ptVy = -4;
+  partsSpawn(PT_SMOKE, (int16_t)(ptPx + 4), (int16_t)(ptPy - 5), 0, 0, 20);
+}
+
+static void ptUpdate(void) {
+  if (ptPhase == GP_READY) {
+    if (J.shortPress) { ptLoadLevel(ptLevel); ptPhase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (ptPhase == GP_OVER) {
+    if (J.shortPress) { ptInit(); markActivity(); }
+    return;
+  }
+  if (ptPhase == GP_WIN) {
+    partsUpdate();
+    if (J.shortPress) { ptInit(); markActivity(); }
+    return;
+  }
+  if (ptPhase == GP_CLEAR) {
+    partsUpdate();
+    if (J.shortPress) {
+      ptLevel++;
+      if (ptLevel >= 3) { ptPhase = GP_WIN; confettiBurst(80, 60); }
+      else { ptLoadLevel(ptLevel); ptPhase = GP_PLAY; }
+      markActivity();
+    }
+    return;
+  }
+  if (ptPhase == GP_DEAD) {
+    ptDeadT++;
+    ptVy = (int8_t)(ptVy + 1); if (ptVy > 6) ptVy = 6;
+    ptPy = (int16_t)(ptPy + ptVy);
+    partsUpdate();
+    if (ptDeadT > 26) {
+      if (ptLives > 1) { ptLives--; ptLoadLevel(ptLevel); ptPhase = GP_PLAY; }
+      else { ptLives = 0; ptPhase = GP_OVER; updateBest(G_QUEST, ptScore); }
+    }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  markActivity();   // an active game counts as activity (no idle timeout in game)
+
+  // horizontal input with acceleration / friction
+  int8_t want = 0;
+  if (J.dirX < 0) want = -1;
+  if (J.dirX > 0) want = 1;
+  if (want) {
+    ptFace = (want > 0);
+    ptVx = (int8_t)clampi((int16_t)(ptVx + want), -2, 2);
+  } else {
+    if (ptVx > 0) ptVx--; else if (ptVx < 0) ptVx++;
+  }
+
+  // jump: button-down or UP edge, with coyote time + variable height
+  if (J.press || J.edgeY < 0) ptJumpBuf = 6;
+  if (ptJumpBuf) ptJumpBuf--;
+  if (ptCoyote) ptCoyote--;
+  if (ptJumpBuf && (ptOnGround || ptCoyote)) {
+    ptVy = -7; ptOnGround = false; ptJumpBuf = 0; ptCoyote = 0;
+    ptJumpCut = false;
+  }
+  // variable jump height: release (BTN or UP) halves the upward velocity once
+  bool jumpHeld = J.btn || (J.dirY < 0);
+  if (!jumpHeld && !ptJumpCut && ptVy < 0) { ptVy >>= 1; ptJumpCut = true; }
+
+  ptVy = (int8_t)(ptVy + 1); if (ptVy > 6) ptVy = 6;
+
+  // --- horizontal move + collide ---
+  // player box: width 7, height 10, with ptPy = feet position
+  int16_t nx = (int16_t)(ptPx + ptVx);
+  int16_t x0 = (int16_t)(nx / PT_TILE), x1 = (int16_t)((nx + 6) / PT_TILE);
+  int16_t y0 = (int16_t)((ptPy - 10) / PT_TILE), y1 = (int16_t)((ptPy - 1) / PT_TILE);
+  bool hitX = false;
+  for (int16_t ty = y0; ty <= y1 && !hitX; ty++)
+    for (int16_t tx = x0; tx <= x1; tx++)
+      if (ptSolid(tx, ty)) { hitX = true; break; }
+  if (!hitX) ptPx = nx;
+  else ptVx = 0;
+
+  // --- vertical move + collide ---
+  int16_t ny = (int16_t)(ptPy + ptVy);
+  x0 = (int16_t)(ptPx / PT_TILE); x1 = (int16_t)((ptPx + 6) / PT_TILE);
+  y0 = (int16_t)(ny / PT_TILE); y1 = (int16_t)((ny + 9) / PT_TILE);
+  bool hitY = false, landed = false;
+  for (int16_t ty = y0; ty <= y1 && !hitY; ty++)
+    for (int16_t tx = x0; tx <= x1; tx++)
+      if (ptSolid(tx, ty)) { hitY = true; landed = (ptVy > 0); break; }
+  if (!hitY) ptPy = ny;
+  else {
+    if (landed) ptPy = (int16_t)(y0 * PT_TILE);      // feet snap on top of tile
+    ptVy = 0;
+  }
+  bool wasAir = !ptOnGround;
+  ptOnGround = landed;
+  if (ptOnGround && wasAir) ptCoyote = 6;
+  if (ptOnGround && ptVx) ptAnim = (uint8_t)(ptAnim + 1);
+
+  // fall out of the world
+  if (ptPy > 145) { ptKillPlayer(); return; }
+
+  // spikes (body + feet columns)
+  int16_t sc1 = ptTile((int16_t)((ptPx + 3) / PT_TILE), (int16_t)(ptPy / PT_TILE));
+  int16_t sc2 = ptTile((int16_t)((ptPx + 3) / PT_TILE), (int16_t)((ptPy - 2) / PT_TILE));
+  if (sc1 == '^' || sc2 == '^') { ptKillPlayer(); return; }
+
+  // coins
+  for (uint8_t i = 0; i < ptCoinN; i++) {
+    if (!ptCoinA[i].alive) continue;
+    if (ptOverlap(ptPx, (int16_t)(ptPy - 10), 7, 10,
+                  (int16_t)(ptCoinA[i].x - 3), (int16_t)(ptCoinA[i].y - 3), 6, 6)) {
+      ptCoinA[i].alive = false;
+      ptScore = (uint16_t)(ptScore + 10);
+      partsSpawn(PT_COIN, ptCoinA[i].x, ptCoinA[i].y, 0, -1, 16);
+    }
+  }
+
+  // enemies
+  for (uint8_t i = 0; i < ptEnN; i++) {
+    PtEnemy *e = &ptEn[i];
+    if (!e->alive) continue;
+    int16_t mx = (int16_t)(e->x + e->dir);
+    int16_t ahead = (int16_t)((mx + (e->dir > 0 ? 8 : 0)) / PT_TILE);
+    int16_t wallY = (int16_t)((e->y + 4) / PT_TILE);
+    int16_t footY = (int16_t)((e->y + 9) / PT_TILE);
+    if (ptSolid(ahead, wallY) || !ptSolid(ahead, footY)) e->dir = (int8_t)-e->dir;
+    else e->x = mx;
+
+    if (ptOverlap(ptPx, (int16_t)(ptPy - 10), 7, 10, e->x, e->y, 8, 8)) {
+      if (ptVy > 0 && ptPy < e->y + 6) {          // stomp from above
+        e->alive = false; ptVy = -4; ptScore = (uint16_t)(ptScore + 25);
+        partsSpawn(PT_SMOKE, (int16_t)(e->x + 4), (int16_t)(e->y + 4), 0, -1, 14);
+      } else { ptKillPlayer(); return; }
+    }
+  }
+
+  // finish flag
+  if (ptOverlap(ptPx, (int16_t)(ptPy - 10), 7, 10, ptFx, (int16_t)(ptFy - 6), 8, 22)) {
+    ptScore = (uint16_t)(ptScore + 100);
+    ptPhase = GP_CLEAR;
+    confettiBurst((int16_t)(ptFx + 4), (int16_t)(ptFy + 4));
+  }
+
+  // camera
+  ptCam = (int16_t)clampi((int16_t)(ptPx - 64), 0, (int16_t)(ptW * PT_TILE - SCREEN_W));
+  partsUpdate();
+}
+
+static void ptDrawHero(int16_t x, int16_t feetY, bool face, bool inAir, uint8_t anim) {
+  int16_t y = (int16_t)(feetY - 10);
+  // head
+  fb.fillRect((int16_t)(x + 1), y, 6, 4, RGB(255, 214, 176));
+  fb.fillRect((int16_t)(x + 1), y, 6, 1, RGB(90, 60, 30));       // hair
+  fb.drawPixel((int16_t)(x + (face ? 5 : 2)), (int16_t)(y + 2), P_EYE);
+  // body
+  fb.fillRect(x, (int16_t)(y + 4), 7, 4, C_BLUE);
+  fb.fillRect(x, (int16_t)(y + 4), 7, 1, RGB(110, 170, 255));
+  // legs
+  if (inAir) {
+    fb.fillRect(x, (int16_t)(y + 8), 3, 2, RGB(40, 60, 140));
+    fb.fillRect((int16_t)(x + 4), (int16_t)(y + 8), 3, 2, RGB(40, 60, 140));
+  } else if (anim & 2) {
+    fb.fillRect(x, (int16_t)(y + 8), 2, 2, RGB(40, 60, 140));
+    fb.fillRect((int16_t)(x + 5), (int16_t)(y + 8), 2, 2, RGB(40, 60, 140));
+  } else {
+    fb.fillRect((int16_t)(x + 1), (int16_t)(y + 8), 2, 2, RGB(40, 60, 140));
+    fb.fillRect((int16_t)(x + 4), (int16_t)(y + 8), 2, 2, RGB(40, 60, 140));
+  }
+}
+
+static void ptDraw(void) {
+  fb.fillScreen(RGB(18, 20, 44));
+  // parallax hills
+  for (uint8_t i = 0; i < 6; i++) {
+    int16_t hx = (int16_t)(i * 40 - (ptCam >> 2) % 40);
+    fb.fillCircle(hx, 110, 16, RGB(28, 32, 62));
+  }
+  fb.fillRect(0, 108, SCREEN_W, 20, RGB(24, 26, 52));
+
+  // visible tiles only
+  int16_t c0 = (int16_t)(ptCam / PT_TILE);
+  for (int16_t tx = c0; tx <= c0 + 21 && tx < ptW; tx++) {
+    if (tx < 0) continue;
+    int16_t sx = (int16_t)(tx * PT_TILE - ptCam);
+    for (int16_t ty = 0; ty < PT_ROWS; ty++) {
+      char c = ptMap[ty][tx];
+      int16_t sy = (int16_t)(12 + ty * PT_TILE);
+      if (c == '#') {
+        fb.fillRect(sx, sy, PT_TILE, PT_TILE, RGB(110, 76, 42));
+        if (!ptSolid(tx, ty - 1)) fb.fillRect(sx, sy, PT_TILE, 3, RGB(80, 180, 80));
+        fb.drawPixel((int16_t)(sx + 2), (int16_t)(sy + 5), RGB(88, 60, 34));
+        fb.drawPixel((int16_t)(sx + 6), (int16_t)(sy + 3), RGB(88, 60, 34));
+      } else if (c == 'B') {
+        fb.fillRect(sx, sy, PT_TILE, PT_TILE, RGB(190, 110, 50));
+        fb.drawRect(sx, sy, PT_TILE, PT_TILE, RGB(120, 66, 28));
+        fb.drawFastHLine(sx, (int16_t)(sy + 4), PT_TILE, RGB(150, 86, 38));
+        fb.drawFastVLine((int16_t)(sx + 3), sy, 4, RGB(150, 86, 38));
+        fb.drawFastVLine((int16_t)(sx + 7), (int16_t)(sy + 4), 4, RGB(150, 86, 38));
+      } else if (c == '^') {
+        fb.fillTriangle((int16_t)(sx + 1), (int16_t)(sy + 8), (int16_t)(sx + 3), (int16_t)(sy + 1),
+                        (int16_t)(sx + 5), (int16_t)(sy + 8), RGB(190, 195, 215));
+        fb.fillTriangle((int16_t)(sx + 4), (int16_t)(sy + 8), (int16_t)(sx + 6), (int16_t)(sy + 2),
+                        (int16_t)(sx + 8), (int16_t)(sy + 8), RGB(160, 165, 190));
+      }
+    }
+  }
+
+  // finish flag
+  int16_t fxs = (int16_t)(ptFx - ptCam);
+  if (fxs > -14 && fxs < SCREEN_W) {
+    fb.fillRect((int16_t)(fxs + 1), (int16_t)(ptFy - 6), 2, 24, C_TEXT);
+    uint8_t ph = (uint8_t)((millis() / 250) & 1);
+    fb.fillTriangle((int16_t)(fxs + 3), (int16_t)(ptFy - 6),
+                    (int16_t)(fxs + 3), (int16_t)(ptFy + 1),
+                    (int16_t)(fxs + 12 - ph), (int16_t)(ptFy - 2), C_RED);
+    fb.fillCircle((int16_t)(fxs + 2), (int16_t)(ptFy - 7), 2, C_GOLD);
+  }
+
+  // coins (animated spin)
+  for (uint8_t i = 0; i < ptCoinN; i++) {
+    if (!ptCoinA[i].alive) continue;
+    int16_t sx = (int16_t)(ptCoinA[i].x - ptCam);
+    if (sx < -6 || sx > SCREEN_W + 6) continue;
+    uint8_t ph = (uint8_t)(((millis() / 120) + i) & 3);
+    int16_t wdt = (ph < 2) ? 3 : (ph == 2 ? 2 : 1);
+    fb.fillEllipse(sx, ptCoinA[i].y, wdt, 3, C_GOLD);
+    fb.drawEllipse(sx, ptCoinA[i].y, wdt, 3, RGB(180, 130, 0));
+  }
+
+  // enemies
+  for (uint8_t i = 0; i < ptEnN; i++) {
+    PtEnemy *e = &ptEn[i];
+    if (!e->alive) continue;
+    int16_t sx = (int16_t)(e->x - ptCam);
+    if (sx < -10 || sx > SCREEN_W + 10) continue;
+    int16_t bob = (int16_t)(((millis() / 200) + i) & 1);
+    fb.fillEllipse((int16_t)(sx + 4), (int16_t)(e->y + 4 - bob), 5, 4, C_RED);
+    fb.drawEllipse((int16_t)(sx + 4), (int16_t)(e->y + 4 - bob), 5, 4, RGB(140, 30, 30));
+    fb.drawPixel((int16_t)(sx + (e->dir > 0 ? 6 : 2)), (int16_t)(e->y + 3 - bob), 0xFFFF);
+    fb.fillRect((int16_t)(sx + 1), (int16_t)(e->y + 7), 2, 1, RGB(90, 20, 20));
+    fb.fillRect((int16_t)(sx + 6), (int16_t)(e->y + 7), 2, 1, RGB(90, 20, 20));
+  }
+
+  // player (blink while dying)
+  if (!(ptPhase == GP_DEAD && (ptDeadT & 2))) {
+    ptDrawHero((int16_t)(ptPx - ptCam), ptPy, ptFace, !ptOnGround, ptAnim);
+  }
+  partsDraw();
+
+  // HUD
+  hudDraw("TINY QUEST", ptScore);
+  for (uint8_t i = 0; i < ptLives; i++) drawHeartS((int16_t)(124 + i * 9), 6, C_PINK);
+  char lb[8];
+  snprintf(lb, sizeof(lb), "L%u", (unsigned)(ptLevel + 1));
+  textAt(66, 3, lb, C_CYAN, 1);
+
+  if (ptPhase == GP_READY) {
+    dimScreen(1);
+    panel(20, 40, 120, 48, C_PANEL, C_EDGE);
+    textCenter(46, "TINY QUEST", C_ACCENT, 2);
+    textCenter(66, "BTN/UP=JUMP STOMP FOES", C_TEXT, 1);
+    if ((millis() / 400) & 1) textCenter(78, "PRESS TO START", C_CYAN, 1);
+  } else if (ptPhase == GP_CLEAR) {
+    dimScreen(2);
+    panel(24, 44, 112, 40, C_PANEL, C_GREEN);
+    textCenter(50, "LEVEL CLEAR!", C_GREEN, 2);
+    if ((millis() / 400) & 1) textCenter(70, "PRESS=NEXT", C_CYAN, 1);
+  } else if (ptPhase == GP_WIN) {
+    dimScreen(2);
+    panel(16, 36, 128, 56, C_PANEL, C_GOLD);
+    textCenter(44, "YOU ESCAPED!", C_GOLD, 2);
+    textAt(38, 64, "TOTAL", C_DIM, 1);
+    numRight(124, 64, ptScore, 0xFFFF, 2);
+    if ((millis() / 400) & 1) textCenter(84, "PRESS=PLAY AGAIN", C_CYAN, 1);
+  } else if (ptPhase == GP_OVER) {
+    overOverlay("GAME OVER", ptScore, bestScore[G_QUEST], C_RED);
+  }
+}
+
+// ===========================================================================
+//  GAME 4 - TURBO RUSH   (original top-down arcade racer)
+//    * 3-lane scrolling road, accelerating traffic, coins
+//    * gas / brake, steering, crash sequence, distance score, best
+// ===========================================================================
+#define TR_ROAD_L 26
+#define TR_ROAD_R 134
+#define TR_CARS   5
+#define TR_COINS  4
+
+struct TrCar { int16_t x, y; int16_t spd; uint16_t col; bool alive; };
+TrCar trCar[TR_CARS];
+struct TrCoin { int16_t x, y; bool alive; };
+TrCoin trCoinA[TR_COINS];
+uint8_t trPhase = GP_READY;
+int16_t trX = 74, trSpeed = 3, trDist = 0;
+uint16_t trScore = 0, trCoins = 0;
+uint16_t trBest = 0;
+int16_t trScroll = 0;
+uint8_t trSpawnT = 0, trCoinT = 0;
+uint8_t trFlash = 0;
+
+static void trInit(void) {
+  trPhase = GP_READY; trX = 74; trSpeed = 3; trDist = 0;
+  trScore = 0; trCoins = 0; trBest = bestScore[G_RACE];
+  trSpawnT = 0; trCoinT = 0; trFlash = 0;
+  memset(trCar, 0, sizeof(trCar));
+  memset(trCoinA, 0, sizeof(trCoinA));
+  partsClear();
+}
+
+static void trDrawCar(int16_t x, int16_t y, uint16_t body, bool player) {
+  fb.fillRoundRect(x, y, 13, 18, 3, body);
+  fb.fillRoundRect((int16_t)(x + 2), (int16_t)(y + 3), 9, 5, 2, RGB(170, 220, 255));
+  fb.fillRoundRect((int16_t)(x + 2), (int16_t)(y + 11), 9, 4, 2, RGB(120, 170, 210));
+  fb.fillRect((int16_t)(x - 1), (int16_t)(y + 3), 2, 4, RGB(30, 30, 40));   // wheels
+  fb.fillRect((int16_t)(x + 12), (int16_t)(y + 3), 2, 4, RGB(30, 30, 40));
+  fb.fillRect((int16_t)(x - 1), (int16_t)(y + 12), 2, 4, RGB(30, 30, 40));
+  fb.fillRect((int16_t)(x + 12), (int16_t)(y + 12), 2, 4, RGB(30, 30, 40));
+  if (player) {
+    fb.fillRect((int16_t)(x + 1), y, 3, 1, 0xFFFF);              // headlights
+    fb.fillRect((int16_t)(x + 9), y, 3, 1, 0xFFFF);
+  } else {
+    fb.fillRect((int16_t)(x + 1), (int16_t)(y + 17), 3, 1, C_RED);   // tail lights
+    fb.fillRect((int16_t)(x + 9), (int16_t)(y + 17), 3, 1, C_RED);
+  }
+}
+
+static void trUpdate(void) {
+  if (trPhase == GP_READY) {
+    if (J.shortPress) { trPhase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (trPhase == GP_OVER) {
+    partsUpdate();
+    if (J.shortPress) { trInit(); markActivity(); }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  markActivity();
+
+  // speed: gas up to 7, brake down to 2, coast 4
+  int16_t want = 4;
+  if (J.dirY < 0) want = 7;
+  if (J.dirY > 0) want = 2;
+  if (trSpeed < want) trSpeed++; else if (trSpeed > want) trSpeed--;
+
+  trDist = (int16_t)(trDist + trSpeed);
+  trScroll = (int16_t)(trScroll + trSpeed);
+  if (trScroll > 31) trScroll = (int16_t)(trScroll - 32);
+  trScore = (uint16_t)(trDist / 8 + trCoins * 25);
+
+  // steering (digital -> responsive, clamped to road)
+  if (J.dirX < 0) trX = (int16_t)(trX - 3);
+  if (J.dirX > 0) trX = (int16_t)(trX + 3);
+  trX = (int16_t)clampi(trX, TR_ROAD_L + 2, TR_ROAD_R - 15);
+
+  // difficulty ramp: more traffic over distance
+  uint8_t spawnGap = (uint8_t)(46 - trDist / 260);
+  if (spawnGap < 18) spawnGap = 18;
+
+  // spawn traffic
+  if (++trSpawnT >= spawnGap) {
+    trSpawnT = 0;
+    uint8_t aliveN = 0;
+    for (uint8_t i = 0; i < TR_CARS; i++) if (trCar[i].alive) aliveN++;
+    if (aliveN < (uint8_t)(2 + trDist / 900 > TR_CARS ? TR_CARS : 2 + trDist / 900)) {
+      for (uint8_t i = 0; i < TR_CARS; i++) {
+        if (!trCar[i].alive) {
+          trCar[i].x = (int16_t)(TR_ROAD_L + 4 + rnd(3) * 34);
+          trCar[i].y = HUD_H - 22;
+          trCar[i].spd = (int16_t)(1 + rnd(3));
+          trCar[i].col = (uint16_t)(C_BLUE + rnd(5) * 3000);
+          trCar[i].alive = true;
+          break;
+        }
+      }
+    }
+  }
+  // spawn coins
+  if (++trCoinT >= 70) {
+    trCoinT = 0;
+    for (uint8_t i = 0; i < TR_COINS; i++) {
+      if (!trCoinA[i].alive) {
+        trCoinA[i].x = (int16_t)(TR_ROAD_L + 6 + rnd(94));
+        trCoinA[i].y = HUD_H - 12;
+        trCoinA[i].alive = true;
+        break;
+      }
+    }
+  }
+
+  // traffic: scroll toward the player, collide
+  for (uint8_t i = 0; i < TR_CARS; i++) {
+    if (!trCar[i].alive) continue;
+    trCar[i].y = (int16_t)(trCar[i].y + trSpeed - trCar[i].spd);
+    if (trCar[i].y > SCREEN_H + 4) { trCar[i].alive = false; continue; }
+    if (trX + 12 > trCar[i].x && trX < trCar[i].x + 13 &&
+        117 > trCar[i].y && 100 < trCar[i].y + 18) {
+      trPhase = GP_OVER; trFlash = 14;
+      updateBest(G_RACE, trScore);
+      shakeAdd(4);
+      for (uint8_t k = 0; k < 5; k++)
+        partsSpawn(PT_SMOKE, (int16_t)(trX + 6), 104, (int8_t)((int8_t)rnd(5) - 2),
+                   (int8_t)((int8_t)rnd(3) - 2), 24);
+    }
+  }
+  // coins: collect
+  for (uint8_t i = 0; i < TR_COINS; i++) {
+    if (!trCoinA[i].alive) continue;
+    trCoinA[i].y = (int16_t)(trCoinA[i].y + trSpeed);
+    if (trCoinA[i].y > SCREEN_H + 6) { trCoinA[i].alive = false; continue; }
+    if (trX + 12 > trCoinA[i].x && trX < trCoinA[i].x + 7 &&
+        118 > trCoinA[i].y && 100 < trCoinA[i].y + 7) {
+      trCoinA[i].alive = false;
+      trCoins++;
+      partsSpawn(PT_COIN, (int16_t)(trCoinA[i].x + 3), (int16_t)(trCoinA[i].y + 3), 0, -1, 14);
+    }
+  }
+  if (trFlash) trFlash--;
+  partsUpdate();
+}
+
+static void trDraw(void) {
+  fb.fillScreen(RGB(22, 60, 34));                                    // grass
+  fb.fillRect(TR_ROAD_L, 0, TR_ROAD_R - TR_ROAD_L, SCREEN_H, RGB(46, 46, 56));  // asphalt
+  fb.fillRect(TR_ROAD_L, 0, 2, SCREEN_H, RGB(180, 180, 190));
+  fb.fillRect((int16_t)(TR_ROAD_R - 2), 0, 2, SCREEN_H, RGB(180, 180, 190));
+  // dashed lane markers
+  for (int16_t y = (int16_t)(HUD_H - 32 + trScroll); y < SCREEN_H + 16; y += 32) {
+    if (y > HUD_H) fb.fillRect(59, y, 2, 14, RGB(210, 210, 220));
+    if (y > HUD_H) fb.fillRect(95, y, 2, 14, RGB(210, 210, 220));
+  }
+
+  for (uint8_t i = 0; i < TR_COINS; i++) {
+    if (!trCoinA[i].alive) continue;
+    uint8_t ph = (uint8_t)(((millis() / 120) + i) & 3);
+    fb.fillEllipse((int16_t)(trCoinA[i].x + 3), (int16_t)(trCoinA[i].y + 3),
+                   (ph < 2) ? 3 : 1, 3, C_GOLD);
+  }
+  for (uint8_t i = 0; i < TR_CARS; i++)
+    if (trCar[i].alive) trDrawCar(trCar[i].x, trCar[i].y, trCar[i].col, false);
+
+  if (!(trPhase == GP_OVER && (trFlash & 1))) trDrawCar(trX, 100, C_RED, true);
+  partsDraw();
+
+  hudDraw("TURBO RUSH", trScore);
+  // speed gauge
+  fb.fillRect(44, 3, 44, 6, RGB(30, 30, 46));
+  fb.fillRect(44, 3, (int16_t)(trSpeed * 6), 6, (trSpeed >= 6) ? C_GOLD : C_CYAN);
+  textAt(90, 3, "SPD", C_DIM, 1);
+
+  if (trPhase == GP_READY) {
+    dimScreen(1);
+    panel(18, 36, 124, 56, C_PANEL, C_EDGE);
+    textCenter(42, "TURBO RUSH", C_ACCENT, 2);
+    textCenter(62, "L/R=STEER UP=GAS", C_TEXT, 1);
+    textCenter(70, "DOWN=BRAKE", C_TEXT, 1);
+    if ((millis() / 400) & 1) textCenter(82, "PRESS TO RACE", C_CYAN, 1);
+  } else if (trPhase == GP_OVER) {
+    overOverlay("CRASH!", trScore, trBest, C_RED);
+  }
+}

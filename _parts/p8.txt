@@ -1,0 +1,597 @@
+// ============================================================================
+//  PART 8 - GAME 9 "CRYPT DASH" (top-down dungeon) + GAME 10 "2048"
+// ============================================================================
+
+// ===========================================================================
+//  GAME 9 - CRYPT DASH   (compact top-down dungeon escape)
+//    * smooth tile-based movement, walls, key + locked door, gems
+//    * patrolling / chasing monsters, spikes, exit, 3 levels
+//  Legend: '#' wall   '.' floor   'K' key   'D' door   'E' exit
+//          'G' gem    'S' spikes  'p' start 'm' monster
+// ===========================================================================
+#define DC_W 20
+#define DC_H 14
+#define DC_MON 3
+
+struct DcLv { const char *rows[DC_H]; };
+const DcLv dcLv[3] = {
+  { { "####################",
+      "#p..........#......#",
+      "#....#####..#......#",
+      "#....#......#..G...#",
+      "#....#..G...#......#",
+      "#...........#......#",
+      "#...........D......#",
+      "#...####....#......#",
+      "#.....K.....#......#",
+      "#...........#..m...#",
+      "#...#####...#......#",
+      "#...G.......#..E...#",
+      "#....m......#......#",
+      "####################" } },
+  { { "####################",
+      "#p....G.#....G.....#",
+      "#.......#..####....#",
+      "#.......#..........#",
+      "#..K....#.m........#",
+      "#.......#..........#",
+      "#..####.#.#####....#",
+      "#.......D..........#",
+      "#.#####.#.#####....#",
+      "#...m...#..........#",
+      "#.......#....S.....#",
+      "#.......#.........E#",
+      "#.......#.G........#",
+      "####################" } },
+  { { "####################",
+      "#p........#........#",
+      "#.####....#..G.....#",
+      "#.....#...#........#",
+      "#.K...#...#####....#",
+      "#.....#...#....S...#",
+      "#.....#..mD........#",
+      "#.........#.#####..#",
+      "#.######..#........#",
+      "#...G.....#.....m..#",
+      "#.........#####....#",
+      "#..S......#....E...#",
+      "#.........#........#",
+      "####################" } }
+};
+
+char dcMap[DC_H][DC_W];
+uint8_t dcPhase = GP_READY;
+uint8_t dcLevel = 0, dcLives = 3;
+uint16_t dcScore = 0;
+int32_t dcXQ = 16 * 8, dcYQ = 20 * 8;
+int8_t  dcDirX = 0, dcDirY = 0;
+bool    dcHasKey = false;
+uint8_t dcMsgT = 0;                  // "NEED KEY" message timer
+uint8_t dcDeadT = 0;
+struct DcMon { int32_t x, y; int8_t dx, dy; uint8_t think; bool alive; };
+DcMon dcMon[DC_MON];
+uint8_t dcMonN = 0;
+int16_t dcExitX = 0, dcExitY = 0;
+
+static char dcTileAtPx(int16_t px, int16_t py) {
+  int16_t tx = (int16_t)(px / 8), ty = (int16_t)((py - 12) / 8);
+  if (tx < 0 || tx >= DC_W || ty < 0 || ty >= DC_H) return '#';
+  return dcMap[ty][tx];
+}
+static bool dcSolidPx(int16_t px, int16_t py) {
+  char c = dcTileAtPx(px, py);
+  return (c == '#' || c == 'D');
+}
+
+//  Player box: 6x6 at (x, y)
+static bool dcCanStand(int16_t x, int16_t y) {
+  if (x < 1 || y < 13 || x + 6 > SCREEN_W - 1 || y + 6 > 12 + DC_H * 8 - 1) return false;
+  return !dcSolidPx(x, y) && !dcSolidPx((int16_t)(x + 5), y) &&
+         !dcSolidPx(x, (int16_t)(y + 5)) && !dcSolidPx((int16_t)(x + 5), (int16_t)(y + 5));
+}
+
+//  Generic 6x6 wall test at screen pixel coordinates (used by monsters)
+static bool dcBoxSolid(int16_t x, int16_t y) {
+  return dcSolidPx(x, y) || dcSolidPx((int16_t)(x + 5), y) ||
+         dcSolidPx(x, (int16_t)(y + 5)) || dcSolidPx((int16_t)(x + 5), (int16_t)(y + 5));
+}
+
+static void dcLoadLevel(uint8_t lvl) {
+  for (uint8_t y = 0; y < DC_H; y++)
+    for (uint8_t x = 0; x < DC_W; x++) {
+      char c = dcLv[lvl].rows[y][x];
+      dcMap[y][x] = (c == 0) ? '.' : c;
+    }
+  dcMonN = 0; dcHasKey = false; dcMsgT = 0; dcDeadT = 0;
+  for (uint8_t y = 0; y < DC_H; y++) {
+    for (uint8_t x = 0; x < DC_W; x++) {
+      char c = dcMap[y][x];
+      int16_t sx = (int16_t)(x * 8), sy = (int16_t)(12 + y * 8);
+      if (c == 'p') {
+        dcXQ = (int32_t)(sx * 8); dcYQ = (int32_t)(sy * 8);
+        dcMap[y][x] = '.';
+      } else if (c == 'E') {
+        dcExitX = sx; dcExitY = sy;
+      } else if (c == 'm' && dcMonN < DC_MON) {
+        dcMon[dcMonN].x = (int32_t)(sx * 8);
+        dcMon[dcMonN].y = (int32_t)(sy * 8);
+        dcMon[dcMonN].dx = (int8_t)((rnd(100) < 50) ? -8 : 8);
+        dcMon[dcMonN].dy = 0;
+        dcMon[dcMonN].think = (uint8_t)(30 + rnd(60));
+        dcMon[dcMonN].alive = true;
+        dcMap[y][x] = '.';
+        dcMonN++;
+      }
+    }
+  }
+  dcPhase = GP_PLAY;
+}
+
+static void dcInit(void) {
+  dcLevel = 0; dcLives = 3; dcScore = 0;
+  partsClear();
+  dcLoadLevel(0);
+  dcPhase = GP_READY;
+}
+
+static void dcKill(void) {
+  if (dcPhase != GP_PLAY) return;
+  dcPhase = GP_DEAD; dcDeadT = 0;
+  shakeAdd(3);
+  for (uint8_t i = 0; i < 4; i++)
+    partsSpawn(PT_SMOKE, (int16_t)(dcXQ >> 3), (int16_t)(dcYQ >> 3), 0, 0, 18);
+}
+
+static void dcUpdate(void) {
+  if (dcPhase == GP_READY) {
+    if (J.shortPress) { dcLoadLevel(dcLevel); dcPhase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (dcPhase == GP_OVER) {
+    if (J.shortPress) { dcInit(); markActivity(); }
+    return;
+  }
+  if (dcPhase == GP_WIN) {
+    partsUpdate();
+    if (J.shortPress) { dcInit(); markActivity(); }
+    return;
+  }
+  if (dcPhase == GP_CLEAR) {
+    partsUpdate();
+    if (J.shortPress) {
+      dcLevel++;
+      if (dcLevel >= 3) { dcPhase = GP_WIN; confettiBurst(80, 60); }
+      else { dcLoadLevel(dcLevel); dcPhase = GP_PLAY; }
+      markActivity();
+    }
+    return;
+  }
+  if (dcPhase == GP_DEAD) {
+    dcDeadT++;
+    partsUpdate();
+    if (dcDeadT > 30) {
+      if (dcLives > 1) { dcLives--; dcLoadLevel(dcLevel); dcPhase = GP_PLAY; }
+      else { dcLives = 0; dcPhase = GP_OVER; updateBest(G_CRYPT, dcScore); }
+    }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  markActivity();
+  dcDirX = J.dirX; dcDirY = J.dirY;
+
+  // smooth movement (12/8 px per frame = 1.5 px/frame), axis independent
+  int32_t step = 12;
+  int32_t nqx = dcXQ + (int32_t)dcDirX * step;
+  int32_t nqy = dcYQ + (int32_t)dcDirY * step;
+  int16_t cx = (int16_t)(dcXQ >> 3), cy = (int16_t)(dcYQ >> 3);
+  if (dcDirX && dcCanStand((int16_t)(nqx >> 3), cy)) dcXQ = nqx;
+  if (dcDirY && dcCanStand(cx, (int16_t)(nqy >> 3))) dcYQ = nqy;
+
+  int16_t px = (int16_t)(dcXQ >> 3), py = (int16_t)(dcYQ >> 3);
+  int16_t tx = (int16_t)((px + 3) / 8), ty = (int16_t)((py + 3 - 12) / 8);
+
+  // pickups
+  if (tx >= 0 && tx < DC_W && ty >= 0 && ty < DC_H) {
+    char c = dcMap[ty][tx];
+    if (c == 'K') {
+      dcHasKey = true; dcMap[ty][tx] = '.';
+      partsSpawn(PT_STAR, (int16_t)((tx * 8) + 4), (int16_t)(12 + ty * 8 + 4), 0, -1, 16);
+      dcMsgT = 0;
+    } else if (c == 'G') {
+      dcMap[ty][tx] = '.';
+      dcScore = (uint16_t)(dcScore + 50);
+      partsSpawn(PT_COIN, (int16_t)((tx * 8) + 4), (int16_t)(12 + ty * 8 + 4), 0, -1, 16);
+    } else if (c == 'S') {
+      dcKill(); return;
+    } else if (c == 'E') {
+      dcScore = (uint16_t)(dcScore + 150);
+      dcPhase = GP_CLEAR;
+      confettiBurst((int16_t)(tx * 8 + 4), (int16_t)(12 + ty * 8 + 4));
+      return;
+    }
+  }
+
+  // interact: open an adjacent door with the key
+  if (J.press) {
+    bool doorNear = false, opened = false;
+    for (int8_t dy = -1; dy <= 1 && !opened; dy++)
+      for (int8_t dx = -1; dx <= 1 && !opened; dx++) {
+        int16_t nx = (int16_t)(tx + dx), ny = (int16_t)(ty + dy);
+        if (nx < 0 || nx >= DC_W || ny < 0 || ny >= DC_H) continue;
+        if (dcMap[ny][nx] == 'D') {
+          doorNear = true;
+          if (dcHasKey) {
+            dcMap[ny][nx] = '.';
+            dcHasKey = false;
+            dcScore = (uint16_t)(dcScore + 25);
+            opened = true;
+            shakeAdd(2);
+            for (uint8_t i = 0; i < 5; i++)
+              partsSpawn(PT_SPARK, (int16_t)(nx * 8 + 4), (int16_t)(12 + ny * 8 + 4), 0, 0, 14);
+          }
+        }
+      }
+    if (doorNear && !opened) dcMsgT = 70;   // no key (or nothing happened)
+  }
+  if (dcMsgT) dcMsgT--;
+
+  // monsters
+  for (uint8_t i = 0; i < dcMonN; i++) {
+    DcMon *m = &dcMon[i];
+    if (!m->alive) continue;
+    int32_t mdx = (int32_t)px - m->x, mdy = (int32_t)py - m->y;
+    int32_t adx = (mdx < 0) ? -mdx : mdx, ady = (mdy < 0) ? -mdy : mdy;
+    bool chase = (adx < 46 * 8 && ady < 46 * 8);
+    int8_t spx = 0, spy = 0;
+    if (chase) {
+      spx = (int8_t)((mdx > 0) ? 10 : -10);
+      spy = (int8_t)((mdy > 0) ? 10 : -10);
+      if (adx > ady) spy = (int8_t)(spy / 3); else spx = (int8_t)(spx / 3);
+    } else {
+      if (--m->think == 0) {
+        m->think = (uint8_t)(30 + rnd(60));
+        if (rnd(100) < 50) { m->dx = (int8_t)((rnd(100) < 50) ? -8 : 8); m->dy = 0; }
+        else               { m->dy = (int8_t)((rnd(100) < 50) ? -8 : 8); m->dx = 0; }
+      }
+      spx = m->dx; spy = m->dy;
+    }
+    // try to move, sliding along walls (both axes independent)
+    int16_t monX = (int16_t)(m->x >> 3), monY = (int16_t)(m->y >> 3);
+    int32_t nx = m->x + spx;
+    if (!dcBoxSolid((int16_t)(nx >> 3), monY)) m->x = nx;
+    else if (!chase) { m->dx = (int8_t)-m->dx; m->think = 1; }
+    monX = (int16_t)(m->x >> 3);
+    int32_t ny = m->y + spy;
+    if (!dcBoxSolid(monX, (int16_t)(ny >> 3))) m->y = ny;
+    else if (!chase) { m->dy = (int8_t)-m->dy; m->think = 1; }
+    monY = (int16_t)(m->y >> 3);
+
+    // monster body box (6x6)
+    if (monX + 6 > px && monX < px + 6 && monY + 6 > py && monY < py + 6) {
+      dcKill(); return;
+    }
+  }
+
+  partsUpdate();
+}
+
+static void dcDraw(void) {
+  fb.fillScreen(RGB(14, 12, 24));
+
+  for (uint8_t y = 0; y < DC_H; y++) {
+    for (uint8_t x = 0; x < DC_W; x++) {
+      char c = dcMap[y][x];
+      int16_t sx = (int16_t)(x * 8), sy = (int16_t)(12 + y * 8);
+      if (c == '#') {
+        fb.fillRect(sx, sy, 8, 8, RGB(52, 46, 78));
+        fb.drawRect(sx, sy, 8, 8, RGB(70, 62, 100));
+        fb.drawPixel((int16_t)(sx + 2), (int16_t)(sy + 3), RGB(64, 56, 92));
+        fb.drawPixel((int16_t)(sx + 5), (int16_t)(sy + 6), RGB(64, 56, 92));
+      } else {
+        fb.fillRect(sx, sy, 8, 8, RGB(24, 20, 40));
+        if (((x + y) & 1) == 0) fb.drawPixel((int16_t)(sx + 7), (int16_t)(sy + 7), RGB(30, 26, 48));
+        if (c == 'S') {
+          fb.fillTriangle((int16_t)(sx + 1), (int16_t)(sy + 7), (int16_t)(sx + 3), (int16_t)(sy + 1),
+                          (int16_t)(sx + 5), (int16_t)(sy + 7), RGB(190, 195, 215));
+          fb.fillTriangle((int16_t)(sx + 4), (int16_t)(sy + 7), (int16_t)(sx + 6), (int16_t)(sy + 2),
+                          (int16_t)(sx + 8), (int16_t)(sy + 7), RGB(150, 155, 180));
+        } else if (c == 'G') {
+          uint8_t ph = (uint8_t)(((millis() / 150)) & 1);
+          fb.fillEllipse((int16_t)(sx + 4), (int16_t)(sy + 4), ph ? 3 : 2, 3, C_PINK);
+          fb.drawPixel((int16_t)(sx + 3), (int16_t)(sy + 3), 0xFFFF);
+        } else if (c == 'K') {
+          fb.fillCircle((int16_t)(sx + 3), (int16_t)(sy + 3), 2, C_GOLD);
+          fb.fillRect((int16_t)(sx + 4), (int16_t)(sy + 4), 3, 2, C_GOLD);
+          fb.fillRect((int16_t)(sx + 6), (int16_t)(sy + 5), 1, 2, C_GOLD);
+        } else if (c == 'D') {
+          fb.fillRect(sx, sy, 8, 8, RGB(140, 96, 40));
+          fb.drawRect(sx, sy, 8, 8, RGB(90, 60, 24));
+          fb.fillCircle((int16_t)(sx + 6), (int16_t)(sy + 4), 1, C_GOLD);
+        } else if (c == 'E') {
+          uint8_t ph = (uint8_t)((millis() / 250) & 1);
+          fb.fillRect(sx, sy, 8, 8, ph ? RGB(60, 220, 160) : RGB(30, 160, 120));
+          fb.fillRect((int16_t)(sx + 2), (int16_t)(sy + 2), 4, 4, RGB(10, 60, 50));
+        }
+      }
+    }
+  }
+
+  // monsters
+  for (uint8_t i = 0; i < dcMonN; i++) {
+    DcMon *m = &dcMon[i];
+    if (!m->alive) continue;
+    int16_t x = (int16_t)(m->x >> 3), y = (int16_t)(m->y >> 3);
+    uint8_t ph = (uint8_t)((millis() / 200) & 1);
+    fb.fillEllipse((int16_t)(x + 3), (int16_t)(y + 4 - ph), 4, 4, RGB(170, 60, 200));
+    fb.drawEllipse((int16_t)(x + 3), (int16_t)(y + 4 - ph), 4, 4, RGB(90, 30, 120));
+    fb.fillCircle((int16_t)(x + 2), (int16_t)(y + 3 - ph), 1, 0xFFFF);
+    fb.fillCircle((int16_t)(x + 5), (int16_t)(y + 3 - ph), 1, 0xFFFF);
+    fb.fillRect((int16_t)(x + 1), (int16_t)(y + 7), 2, 1, RGB(90, 30, 120));
+    fb.fillRect((int16_t)(x + 5), (int16_t)(y + 7), 2, 1, RGB(90, 30, 120));
+  }
+
+  // player (blink while dying)
+  if (!(dcPhase == GP_DEAD && (dcDeadT & 2))) {
+    int16_t x = (int16_t)(dcXQ >> 3), y = (int16_t)(dcYQ >> 3);
+    fb.fillRoundRect(x, y, 6, 6, 2, RGB(120, 230, 150));
+    fb.drawRoundRect(x, y, 6, 6, 2, RGB(40, 130, 80));
+    fb.drawPixel((int16_t)(x + (dcDirX >= 0 ? 4 : 1)), (int16_t)(y + 2), P_EYE);
+    if (dcHasKey) {                       // key carried above the head
+      fb.fillCircle((int16_t)(x + 3), (int16_t)(y - 4), 2, C_GOLD);
+      fb.fillRect((int16_t)(x + 3), (int16_t)(y - 3), 3, 1, C_GOLD);
+    }
+  }
+  partsDraw();
+
+  hudDraw("CRYPT DASH", dcScore);
+  for (uint8_t i = 0; i < dcLives; i++) drawHeartS((int16_t)(118 + i * 9), 6, C_PINK);
+  char lv[8];
+  snprintf(lv, sizeof(lv), "R%u", (unsigned)(dcLevel + 1));
+  textAt(62, 3, lv, C_CYAN, 1);
+  if (dcHasKey) textAt(84, 3, "KEY", C_GOLD, 1);
+
+  if (dcMsgT) {
+    if ((dcMsgT / 8) & 1) textCenter(60, "NEED THE KEY!", C_RED, 1);
+  }
+
+  if (dcPhase == GP_READY) {
+    dimScreen(1);
+    panel(18, 36, 124, 56, C_PANEL, C_EDGE);
+    textCenter(42, "CRYPT DASH", C_ACCENT, 2);
+    textCenter(62, "JOYSTICK=MOVE", C_TEXT, 1);
+    textCenter(70, "BTN=OPEN DOOR W/ KEY", C_TEXT, 1);
+    if ((millis() / 400) & 1) textCenter(82, "PRESS TO ENTER", C_CYAN, 1);
+  } else if (dcPhase == GP_CLEAR) {
+    dimScreen(2);
+    panel(24, 44, 112, 40, C_PANEL, C_GREEN);
+    textCenter(50, "ROOM CLEAR!", C_GREEN, 2);
+    if ((millis() / 400) & 1) textCenter(70, "PRESS=NEXT ROOM", C_CYAN, 1);
+  } else if (dcPhase == GP_WIN) {
+    dimScreen(2);
+    panel(16, 36, 128, 56, C_PANEL, C_GOLD);
+    textCenter(44, "YOU ESCAPED!", C_GOLD, 2);
+    textAt(38, 64, "SCORE", C_DIM, 1);
+    numRight(124, 64, dcScore, 0xFFFF, 2);
+    if ((millis() / 400) & 1) textCenter(84, "PRESS=PLAY AGAIN", C_CYAN, 1);
+  } else if (dcPhase == GP_OVER) {
+    overOverlay("CAUGHT!", dcScore, bestScore[G_CRYPT], C_RED);
+  }
+}
+
+// ===========================================================================
+//  GAME 10 - 2048   (compact number puzzle)
+//    * 4x4 board, joystick swipes (edge-triggered so one flick = one move)
+//    * score, session best, win at 2048, game-over detection
+//    * BTN during play = restart (asks for a second tap to confirm);
+//      HOLD (long press) = pause overlay with EXIT TO MENU
+// ===========================================================================
+uint16_t g2Board[4][4];
+uint16_t g2Score = 0, g2Best = 0;
+uint8_t g2Phase = GP_READY;
+bool    g2Won = false;
+uint8_t g2FlashT = 0;              // brief border pulse after a merge
+uint8_t g2ConfirmT = 0;          // restart confirmation window
+
+static int16_t g2CellX(uint8_t c) { return (int16_t)(27 + c * 27); }
+static int16_t g2CellY(uint8_t r) { return (int16_t)(16 + r * 27); }
+
+static void g2Spawn(void) {
+  uint8_t empt[16], n = 0;
+  for (uint8_t r = 0; r < 4; r++)
+    for (uint8_t c = 0; c < 4; c++)
+      if (!g2Board[r][c]) empt[n++] = (uint8_t)(r * 4 + c);
+  if (!n) return;
+  uint8_t pick = empt[rnd(n)];
+  g2Board[pick / 4][pick % 4] = (rnd(100) < 90) ? 2 : 4;
+}
+
+static void g2Init(void) {
+  memset(g2Board, 0, sizeof(g2Board));
+  g2Score = 0; g2Best = bestScore[G_2048]; g2Won = false;
+  g2FlashT = 0; g2ConfirmT = 0;
+  g2Spawn(); g2Spawn();
+  g2Phase = GP_READY;
+  partsClear();
+}
+
+//  Slide one row left (values in a temp array); returns points scored.
+static uint16_t g2SlideRow(uint16_t *row) {
+  uint16_t tmp[4], out[4];
+  uint8_t n = 0;
+  for (uint8_t i = 0; i < 4; i++) if (row[i]) tmp[n++] = row[i];
+  uint16_t pts = 0;
+  uint8_t o = 0;
+  for (uint8_t i = 0; i < n; i++) {
+    if (i + 1 < n && tmp[i] == tmp[i + 1]) {
+      out[o++] = (uint16_t)(tmp[i] * 2);
+      pts = (uint16_t)(pts + tmp[i] * 2);
+      i++;
+    } else out[o++] = tmp[i];
+  }
+  while (o < 4) out[o++] = 0;
+  for (uint8_t i = 0; i < 4; i++) row[i] = out[i];
+  return pts;
+}
+
+static bool g2Move(int8_t dir) {   // 0=left 1=right 2=up 3=down
+  uint16_t before[4][4];
+  memcpy(before, g2Board, sizeof(g2Board));
+  uint16_t pts = 0;
+  uint16_t line[4];
+  for (uint8_t i = 0; i < 4; i++) {
+    for (uint8_t k = 0; k < 4; k++) {
+      if (dir == 0) line[k] = g2Board[i][k];
+      else if (dir == 1) line[k] = g2Board[i][3 - k];
+      else if (dir == 2) line[k] = g2Board[k][i];
+      else line[k] = g2Board[3 - k][i];
+    }
+    pts = (uint16_t)(pts + g2SlideRow(line));
+    for (uint8_t k = 0; k < 4; k++) {
+      uint16_t v = line[k];
+      if (dir == 0) g2Board[i][k] = v;
+      else if (dir == 1) g2Board[i][3 - k] = v;
+      else if (dir == 2) g2Board[k][i] = v;
+      else g2Board[3 - k][i] = v;
+    }
+  }
+  bool moved = (memcmp(before, g2Board, sizeof(g2Board)) != 0);
+  if (moved) {
+    g2Score = (uint16_t)(g2Score + pts);
+    if (g2Score > g2Best) g2Best = g2Score;
+    g2Spawn();
+    if (pts) { g2FlashT = 5; }
+  }
+  return moved;
+}
+
+static bool g2HasMoves(void) {
+  for (uint8_t r = 0; r < 4; r++)
+    for (uint8_t c = 0; c < 4; c++) {
+      if (!g2Board[r][c]) return true;
+      if (c < 3 && g2Board[r][c] == g2Board[r][c + 1]) return true;
+      if (r < 3 && g2Board[r][c] == g2Board[r + 1][c]) return true;
+    }
+  return false;
+}
+
+static uint16_t g2TileColor(uint16_t v) {
+  switch (v) {
+    case 2:    return RGB(55, 55, 75);
+    case 4:    return RGB(70, 70, 95);
+    case 8:    return RGB(60, 140, 170);
+    case 16:   return RGB(60, 180, 150);
+    case 32:   return RGB(110, 190, 80);
+    case 64:   return RGB(230, 180, 60);
+    case 128:  return RGB(240, 140, 50);
+    case 256:  return RGB(240, 90, 60);
+    case 512:  return RGB(220, 70, 120);
+    case 1024: return RGB(170, 90, 230);
+    case 2048: return RGB(255, 215, 70);
+    default:   return (v > 2048) ? RGB(120, 220, 255) : RGB(45, 45, 62);
+  }
+}
+
+static void g2Update(void) {
+  if (g2Phase == GP_READY) {
+    if (J.shortPress) { g2Phase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (g2Phase == GP_OVER) {
+    if (J.shortPress) { g2Init(); g2Phase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (g2Phase == GP_WIN) {
+    if (J.shortPress) { g2Phase = GP_PLAY; g2Won = true; markActivity(); }
+    if (J.edgeX || J.edgeY) { g2Phase = GP_PLAY; g2Won = true; markActivity(); }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  markActivity();
+
+  // restart with confirmation (two taps inside 1.5 s)
+  if (J.shortPress) {
+    if (g2ConfirmT == 0) { g2ConfirmT = 45; }
+    else { g2Init(); g2Phase = GP_PLAY; return; }
+  }
+  if (g2ConfirmT) g2ConfirmT--;
+
+  int8_t dir = -1;
+  if (J.edgeX < 0) dir = 0;
+  else if (J.edgeX > 0) dir = 1;
+  else if (J.edgeY < 0) dir = 2;
+  else if (J.edgeY > 0) dir = 3;
+
+  if (dir >= 0) {
+    g2Move(dir);
+    if (!g2HasMoves()) {
+      g2Phase = GP_OVER;
+      if (g2Score > bestScore[G_2048]) bestScore[G_2048] = g2Score;
+    } else if (!g2Won) {
+      for (uint8_t r = 0; r < 4; r++)
+        for (uint8_t c = 0; c < 4; c++)
+          if (g2Board[r][c] >= 2048) { g2Won = true; g2Phase = GP_WIN; confettiBurst(80, 60); }
+    }
+  }
+  if (g2FlashT) g2FlashT--;
+}
+
+static void g2Draw(void) {
+  fb.fillScreen(C_BG);
+  textCenter(3, "2048", C_ACCENT, 1);
+
+  fb.fillRoundRect(24, 13, 112, 112, 4, RGB(30, 30, 48));
+  fb.drawRoundRect(24, 13, 112, 112, 4, g2FlashT ? C_GOLD : C_EDGE);
+
+  for (uint8_t r = 0; r < 4; r++) {
+    for (uint8_t c = 0; c < 4; c++) {
+      int16_t x = g2CellX(c), y = g2CellY(r);
+      uint16_t v = g2Board[r][c];
+      if (!v) {
+        fb.fillRoundRect(x, y, 25, 25, 3, RGB(22, 22, 38));
+        continue;
+      }
+      uint16_t col = g2TileColor(v);
+      fb.fillRoundRect(x, y, 25, 25, 3, col);
+      fb.drawRoundRect(x, y, 25, 25, 3, RGB(50, 50, 70));
+      // number, auto-sized
+      char b[8];
+      snprintf(b, sizeof(b), "%u", (unsigned)v);
+      uint8_t len = (uint8_t)strlen(b);
+      uint16_t fg = (v <= 4) ? C_TEXT : RGB(30, 20, 10);
+      if (len <= 2) {
+        int16_t w = (int16_t)(len * 12);
+        textAt((int16_t)(x + (25 - w) / 2), (int16_t)(y + 6), b, fg, 2);
+      } else {
+        int16_t w = (int16_t)(len * 6);
+        textAt((int16_t)(x + (25 - w) / 2), (int16_t)(y + 9), b, fg, 1);
+      }
+    }
+  }
+
+  hudDraw("2048", g2Score);
+  fb.fillRect(0, 11, SCREEN_W, 2, C_BG);   // tidy line under the HUD
+
+  if (g2ConfirmT) {
+    if ((g2ConfirmT / 6) & 1) textCenter(60, "TAP AGAIN TO RESTART", C_RED, 1);
+  }
+
+  if (g2Phase == GP_READY) {
+    dimScreen(1);
+    panel(14, 34, 132, 62, C_PANEL, C_EDGE);
+    textCenter(40, "2048", C_ACCENT, 2);
+    textCenter(60, "FLICK JOYSTICK TO SLIDE", C_TEXT, 1);
+    textCenter(68, "BTN=TAP TWICE=RESTART", C_TEXT, 1);
+    textCenter(76, "HOLD=MENU", C_DIM, 1);
+    if ((millis() / 400) & 1) textCenter(88, "PRESS TO PLAY", C_CYAN, 1);
+  } else if (g2Phase == GP_WIN) {
+    dimScreen(2);
+    panel(20, 38, 120, 52, C_PANEL, C_GOLD);
+    textCenter(44, "2048 REACHED!", C_GOLD, 2);
+    textCenter(64, "PRESS=KEEP GOING", C_TEXT, 1);
+    textCenter(74, "HOLD=BACK TO MENU", C_DIM, 1);
+  } else if (g2Phase == GP_OVER) {
+    overOverlay("NO MOVES!", g2Score, g2Best, C_RED);
+  }
+}

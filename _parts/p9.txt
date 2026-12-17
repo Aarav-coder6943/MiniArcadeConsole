@@ -1,0 +1,262 @@
+// ============================================================================
+//  PART 9 - TOP-LEVEL STATE MACHINE, GAME DISPATCH, PAUSE, PERSISTENCE, MAIN
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+//  24. GLOBAL STATE
+// ---------------------------------------------------------------------------
+uint8_t  sysState    = ST_BOOT;   // ST_BOOT / ST_PET / ST_MENU / ST_GAME
+uint8_t  activeGame  = 0;         // GameId of the running game
+bool     gamePaused  = false;     // long-press pause overlay is up
+uint8_t  pauseSel    = 0;         // 0 = RESUME, 1 = EXIT TO MENU
+
+// ---------------------------------------------------------------------------
+//  25. BEST-SCORE PERSISTENCE (ESP32 NVS via Preferences)
+//     Writes are rare and rate limited: only entries that actually changed
+//     are stored, at most once every 2 s, and always when a game is left.
+// ---------------------------------------------------------------------------
+static uint16_t bestCache[GAME_COUNT];   // last values written to NVS
+static uint32_t lastBestSave = 0;
+
+static void bestsLoad(void) {
+  prefs.begin("miniarcade", true);       // read-only namespace
+  for (uint8_t i = 0; i < GAME_COUNT; i++) {
+    char key[4];
+    snprintf(key, sizeof(key), "b%u", (unsigned)i);
+    bestScore[i] = prefs.getUShort(key, 0);
+  }
+  prefs.end();
+  memcpy(bestCache, bestScore, sizeof(bestCache));
+}
+
+static void bestsFlush(bool force) {
+  uint32_t now = millis();
+  if (!force && (now - lastBestSave) < 2000UL) return;
+  bool dirty = false;
+  for (uint8_t i = 0; i < GAME_COUNT; i++) {
+    if (bestScore[i] != bestCache[i]) { dirty = true; break; }
+  }
+  if (!dirty) return;
+  lastBestSave = now;
+  prefs.begin("miniarcade", false);      // read/write namespace
+  for (uint8_t i = 0; i < GAME_COUNT; i++) {
+    if (bestScore[i] == bestCache[i]) continue;
+    char key[4];
+    snprintf(key, sizeof(key), "b%u", (unsigned)i);
+    prefs.putUShort(key, bestScore[i]);
+    bestCache[i] = bestScore[i];
+  }
+  prefs.end();
+}
+
+// ---------------------------------------------------------------------------
+//  26. STATE TRANSITIONS
+// ---------------------------------------------------------------------------
+void enterMenu(void) {
+  menuArmed = false;                     // ignore the press that got us here
+  sysState = ST_MENU;
+  wipeT = millis();
+  markActivity();
+}
+
+void enterPet(bool startSleepy) {
+  menuArmed = false;
+  sysState = ST_PET;
+  petInit(startSleepy);
+  petWakeDone = false;
+  wipeT = millis();
+  markActivity();
+}
+
+//  Per-game start-up: reset that game's own state only.
+static void gameInit(uint8_t id) {
+  switch (id) {
+    case G_SKY:   fhInit();                    break;
+    case G_NUT:   nsLevel = 1; nsSetupLevel(1); break;
+    case G_QUEST: ptInit();                    break;
+    case G_RACE:  trInit();                    break;
+    case G_BRAWL: fiInit();                    break;
+    case G_SPACE: ssInit();                    break;
+    case G_FLIP:  fpInit();                    break;
+    case G_BRICK: bbInit();                    break;
+    case G_CRYPT: dcInit();                    break;
+    case G_2048:  g2Init();                    break;
+    default:      fhInit();                    break;
+  }
+}
+
+void gameLaunch(uint8_t id) {
+  if (id >= GAME_COUNT) id = G_SKY;
+  bestsFlush(true);                         // never lose a record on the way out
+  activeGame = id;
+  gameInit(id);
+  partsClear();
+  gamePaused = false;
+  pauseSel = 0;
+  sysState = ST_GAME;
+  wipeT = millis();
+  menuArmed = false;
+  markActivity();
+}
+
+// ---------------------------------------------------------------------------
+//  27. PAUSE OVERLAY  (long press in any game)
+// ---------------------------------------------------------------------------
+static void pauseDraw(void) {
+  dimScreen(2);
+  panel(34, 40, 92, 52, C_PANEL, C_CYAN);
+  textCenter(46, "PAUSED", C_CYAN, 2);
+  for (uint8_t i = 0; i < 2; i++) {
+    int16_t y = (int16_t)(64 + i * 13);
+    if (pauseSel == i) fb.fillRoundRect(40, y - 2, 80, 12, 2, C_PANEL2);
+    textCenterX(80, y, (i == 0) ? "RESUME" : "EXIT TO MENU",
+                (pauseSel == i) ? 0xFFFF : C_DIM, 1);
+  }
+}
+
+static void pauseUpdate(void) {
+  if (J.edgeY) pauseSel ^= 1;
+  if (J.longPress) {                       // long press again = resume
+    gamePaused = false;
+    markActivity();
+    return;
+  }
+  if (J.shortPress) {
+    markActivity();
+    if (pauseSel == 0) { gamePaused = false; return; }
+    bestsFlush(true);
+    enterMenu();
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  28. ONE FRAME OF THE ACTIVE GAME
+// ---------------------------------------------------------------------------
+void gameFrame(void) {
+  if (gamePaused) { pauseUpdate(); return; }
+  if (J.longPress) { gamePaused = true; pauseSel = 0; return; }
+
+  switch (activeGame) {
+    case G_SKY:   fhUpdate(); fhDraw(); break;
+    case G_NUT:   nsUpdate(); nsDraw(); break;
+    case G_QUEST: ptUpdate(); ptDraw(); break;
+    case G_RACE:  trUpdate(); trDraw(); break;
+    case G_BRAWL: fiUpdate(); fiDraw(); break;
+    case G_SPACE: ssUpdate(); ssDraw(); break;
+    case G_FLIP:  fpUpdate(); fpDraw(); break;
+    case G_BRICK: bbUpdate(); bbDraw(); break;
+    case G_CRYPT: dcUpdate(); dcDraw(); break;
+    case G_2048:  g2Update(); g2Draw(); break;
+    default:      break;
+  }
+  if (gamePaused) { pauseDraw(); return; }  // (defensive: nothing pauses here yet)
+  bestsFlush(false);
+}
+
+// ---------------------------------------------------------------------------
+//  29. ONE FRAME OF THE IDLE PET
+// ---------------------------------------------------------------------------
+static void petFrame(void) {
+  if (inputMeaningful()) markActivity();
+
+  // joystick flicks make Pip look around / react
+  if (J.edgeX || J.edgeY) petReact(J.edgeX, J.edgeY);
+
+  // a press wakes Pip up; the wake animation hands over to the launcher
+  if ((J.shortPress || J.longPress) && petAnim != PET_WAKE) petWakeStart();
+
+  petUpdate();
+  petDraw();
+
+  if (petWakeDone) { petWakeDone = false; enterMenu(); }
+}
+
+// ---------------------------------------------------------------------------
+//  30. SCREEN SHAKE  (whole-frame jitter, decays to zero)
+// ---------------------------------------------------------------------------
+static void applyShake(void) {
+  if (!shakeX && !shakeY) return;
+  static uint16_t line[SCREEN_W];
+
+  if (shakeY) {
+    for (int16_t y = 0; y < SCREEN_H; y++) {
+      int16_t sy = (int16_t)(y - shakeY);
+      uint16_t *dst = &fb.px[(int32_t)y * SCREEN_W];
+      if (sy < 0 || sy >= SCREEN_H) {
+        for (int16_t x = 0; x < SCREEN_W; x++) dst[x] = C_BLACK;
+      } else if (sy != y) {
+        memcpy(dst, &fb.px[(int32_t)sy * SCREEN_W], SCREEN_W * 2);
+      }
+    }
+  }
+  if (shakeX) {
+    for (int16_t y = 0; y < SCREEN_H; y++) {
+      uint16_t *row = &fb.px[(int32_t)y * SCREEN_W];
+      memcpy(line, row, SCREEN_W * 2);
+      if (shakeX > 0) {
+        for (int16_t x = SCREEN_W - 1; x >= 0; x--)
+          row[x] = (x >= shakeX) ? line[x - shakeX] : C_BLACK;
+      } else {
+        int16_t n = (int16_t)(-shakeX);
+        for (int16_t x = 0; x < SCREEN_W; x++)
+          row[x] = (x + n < SCREEN_W) ? line[x + n] : C_BLACK;
+      }
+    }
+  }
+  // decay: the shake is a one-shot effect, never permanent
+  if (shakeX > 0) shakeX--; else if (shakeX < 0) shakeX++;
+  if (shakeY > 0) shakeY--; else if (shakeY < 0) shakeY++;
+}
+
+// ---------------------------------------------------------------------------
+//  31. FRAME SCHEDULER + MAIN LOOP
+// ---------------------------------------------------------------------------
+uint32_t frameNext = 0;               // time of the next 33 ms tick
+
+void setup(void) {
+  Serial.begin(115200);               // diagnostics only (button edges, polarity)
+  pinMode(PIN_JOY_SW, INPUT_PULLUP);
+  analogReadResolution(12);
+  inputCalibrateStart();              // refined during the boot animation
+
+  tft.initR(TFT_TAB_INIT);
+  tft.setRotation(TFT_ROTATION);
+  tft.setSPISpeed(TFT_SPI_HZ);
+  tft.fillScreen(C_BLACK);
+
+  bestsLoad();
+
+  bootT = millis();
+  frameNext = millis();
+  sysState = ST_BOOT;
+}
+
+void loop(void) {
+  inputPoll();                        // every iteration -> responsive button
+  uint32_t now = millis();
+  if ((int32_t)(now - frameNext) < 0) return;   // not time for a frame yet
+  frameNext = now + FRAME_MS;
+
+  switch (sysState) {
+    case ST_BOOT:
+      bootUpdateAndDraw();            // hands over to enterPet(false)
+      break;
+    case ST_PET:
+      petFrame();
+      break;
+    case ST_MENU:
+      menuUpdate();                   // may launch a game or fall back to Pip
+      if (sysState == ST_MENU) menuDraw();
+      break;
+    case ST_GAME:
+      gameFrame();                    // may return to the launcher (pause)
+      break;
+    default:
+      enterPet(false);
+      break;
+  }
+
+  drawWipe();                         // transition bars on top of everything
+  applyShake();
+  present();
+}

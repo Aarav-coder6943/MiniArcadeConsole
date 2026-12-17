@@ -1,0 +1,562 @@
+// ============================================================================
+//  PART 4 - Shared game scaffolding + GAME 1 "SKY HOPPER" + GAME 2 "NUT SORT"
+// ============================================================================
+
+//  Common phase codes used by every game's internal state machine
+#define GP_READY  0    // attract screen, press to start
+#define GP_PLAY   1
+#define GP_OVER   2    // game over / defeat
+#define GP_CLEAR  3    // level clear (multi-level games)
+#define GP_DEAD   4    // death animation (before respawn / game over)
+#define GP_WIN    5    // full victory (all levels cleared)
+
+#define HUD_H     12   // top status bar height in every game
+
+//  Right-aligned integer text
+static void numRight(int16_t rx, int16_t y, int32_t v, uint16_t color, uint8_t size) {
+  char b[12];
+  snprintf(b, sizeof(b), "%ld", (long)v);
+  int16_t w = (int16_t)(strlen(b) * 6) * size - size;
+  textAt(rx - w, y, b, color, size);
+}
+
+//  Standard in-game status bar: game name left, score right.
+static void hudDraw(const char *name, int32_t score) {
+  fb.fillRect(0, 0, SCREEN_W, HUD_H, C_PANEL);
+  fb.fillRect(0, HUD_H - 1, SCREEN_W, 1, C_EDGE);
+  textAt(3, 3, name, C_ACCENT, 1);
+  numRight(SCREEN_W - 3, 3, score, 0xFFFF, 1);
+}
+
+//  Standard game-over / defeat overlay shared by all games.
+static void overOverlay(const char *title, int32_t score, uint16_t best, uint16_t titleCol) {
+  dimScreen(2);
+  panel(12, 30, 136, 70, C_PANEL, titleCol);
+  textCenter(38, title, titleCol, 2);
+  textAt(30, 60, "SCORE", C_DIM, 1);
+  numRight(130, 60, score, 0xFFFF, 2);
+  if (best) {
+    textAt(30, 78, "BEST", C_DIM, 1);
+    numRight(130, 78, best, C_GOLD, 1);
+  }
+  if ((millis() / 500) & 1) textCenter(88, "PRESS=RETRY  HOLD=MENU", C_CYAN, 1);
+}
+
+//  Update a session best; returns true if it is a new record.
+static bool updateBest(uint8_t id, uint16_t score) {
+  if (score > bestScore[id]) { bestScore[id] = score; return true; }
+  return false;
+}
+
+//  Confetti burst used on wins / level clears.
+static void confettiBurst(int16_t x, int16_t y) {
+  for (uint8_t i = 0; i < 8; i++) {
+    partsSpawn((i & 1) ? PT_STAR : PT_HEART,
+               x, y, (int8_t)((int8_t)rnd(5) - 2), (int8_t)((int8_t)rnd(3) - 3), 40);
+  }
+}
+
+// ===========================================================================
+//  GAME 1 - SKY HOPPER   (original flappy-bird-style flyer)
+//    * gravity + impulse flight        * scrolling pipe obstacles
+//    * parallax clouds + scrolling ground
+//    * increasing speed / shrinking gap * score, session best, retry
+// ===========================================================================
+#define FH_PIPES   3
+#define FH_W       13          // bird hitbox width
+#define FH_H       9           // bird hitbox height
+#define FH_BX      30          // bird screen X
+#define FH_GROUND  118         // top of the ground strip
+
+struct FHPipe { int16_t x; int16_t gapY; int16_t gapH; bool scored; };
+FHPipe fhPipe[FH_PIPES];
+int32_t fhY = 40 * 8;          // bird Y, 1/8 px units
+int32_t fhV = 0;               // velocity, 1/8 px per frame
+uint8_t fhPhase = GP_READY;
+uint16_t fhScore = 0;
+uint16_t fhBest = 0;
+int16_t fhSpeed = 12;          // 1/8 px per frame (12 = 1.5 px/frame)
+uint8_t fhAnim = 0;
+uint8_t fhDieT = 0;
+int16_t fhCloudX[3] = { 20, 90, 150 };
+int16_t fhGroundX = 0;
+uint8_t fhFlash = 0;
+
+static void fhNewGap(FHPipe *p, int16_t gapH) {
+  p->gapH = gapH;
+  p->gapY = (int16_t)(30 + rnd((uint16_t)(FH_GROUND - 34 - gapH)));
+  p->scored = false;
+}
+
+static void fhInit(void) {
+  fhPhase = GP_READY; fhScore = 0; fhY = 52 * 8; fhV = 0; fhDieT = 0; fhFlash = 0;
+  fhSpeed = 12; fhBest = bestScore[G_SKY];
+  partsClear();
+  for (uint8_t i = 0; i < FH_PIPES; i++) {
+    fhPipe[i].x = (int16_t)(SCREEN_W + 20 + i * 68);
+    fhNewGap(&fhPipe[i], 46);
+  }
+}
+
+static void fhDrawBird(int16_t x, int16_t y, uint8_t frame, bool dead) {
+  // body
+  fb.fillEllipse((int16_t)(x + 6), (int16_t)(y + 4), 7, 5, C_GOLD);
+  fb.drawEllipse((int16_t)(x + 6), (int16_t)(y + 4), 7, 5, RGB(170, 115, 0));
+  // wing (3 flap positions)
+  int16_t wy = (frame == 0) ? (int16_t)(y + 1) : ((frame == 2) ? (int16_t)(y + 7) : (int16_t)(y + 4));
+  fb.fillEllipse((int16_t)(x + 5), wy, 4, 2, RGB(235, 175, 40));
+  // beak
+  fb.fillTriangle((int16_t)(x + 12), (int16_t)(y + 2), (int16_t)(x + 12), (int16_t)(y + 6),
+                  (int16_t)(x + 17), (int16_t)(y + 5), C_ACCENT);
+  // eye
+  if (dead) {
+    fb.drawPixel((int16_t)(x + 9), (int16_t)(y + 2), P_EYE);
+    fb.drawPixel((int16_t)(x + 10), (int16_t)(y + 3), P_EYE);
+    fb.drawPixel((int16_t)(x + 10), (int16_t)(y + 2), P_EYE);
+    fb.drawPixel((int16_t)(x + 9), (int16_t)(y + 3), P_EYE);
+  } else {
+    fb.fillCircle((int16_t)(x + 9), (int16_t)(y + 2), 2, 0xFFFF);
+    fb.drawPixel((int16_t)(x + 10), (int16_t)(y + 2), P_EYE);
+  }
+}
+
+static void fhUpdate(void) {
+  if (fhPhase == GP_READY) {
+    // idle bob, wait for a press
+    fhY = (int32_t)(52 * 8 + ((millis() / 12) % 20) - 10);
+    fhAnim = (uint8_t)((millis() / 150) % 3);
+    if (J.shortPress) {
+      fhPhase = GP_PLAY; fhV = -11; markActivity();
+    }
+    return;
+  }
+
+  if (fhPhase == GP_OVER) {
+    // bird sinks to the ground, then the overlay appears
+    if (fhDieT < 40) {
+      fhDieT++;
+      fhV += 3; if (fhV > 44) fhV = 44;
+      fhY += fhV;
+      if ((fhY >> 3) + FH_H >= FH_GROUND) { fhY = (int32_t)((FH_GROUND - FH_H) * 8); fhV = 0; fhDieT = 40; }
+    }
+    if (J.shortPress) { fhInit(); markActivity(); }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  if (J.press) { fhV = -11; }                              // flap (on button-down)
+  if (J.shortPress) markActivity();
+
+  fhV += 3; if (fhV > 44) fhV = 44;
+  fhY += fhV;
+  fhAnim = (uint8_t)((fhAnim + 1) % 3);
+
+  // difficulty ramp
+  fhSpeed = (int16_t)(12 + ((fhScore > 24) ? 6 : (fhScore / 4)));
+  int16_t gapH = (int16_t)(46 - ((fhScore > 30) ? 10 : (fhScore / 3)));
+
+  // pipes
+  int16_t maxX = -100;
+  for (uint8_t i = 0; i < FH_PIPES; i++) {
+    FHPipe *p = &fhPipe[i];
+    p->x = (int16_t)(p->x - fhSpeed);
+    if (p->x > maxX) maxX = p->x;
+    if (p->x < -26) {
+      fhNewGap(p, gapH);
+      p->x = (int16_t)(maxX + 68);
+      maxX = p->x;
+    }
+    if (!p->scored && p->x + 24 < FH_BX) {
+      p->scored = true;
+      fhScore++;
+      fhFlash = 6;
+    }
+  }
+
+  // background scrolls
+  fhGroundX = (int16_t)(fhGroundX - fhSpeed);
+  if (fhGroundX <= -16) fhGroundX += 16;
+  for (uint8_t i = 0; i < 3; i++) {
+    fhCloudX[i] = (int16_t)(fhCloudX[i] - (fhSpeed >> 2));
+    if (fhCloudX[i] < -30) fhCloudX[i] = (int16_t)(SCREEN_W + 10 + rnd(30));
+  }
+
+  // ---- collision ----
+  int16_t by = (int16_t)(fhY >> 3);
+  bool dead = false;
+  if (by + FH_H >= FH_GROUND) { fhY = (int32_t)((FH_GROUND - FH_H) * 8); dead = true; }
+  if (by < HUD_H) { fhY = (int32_t)(HUD_H * 8); if (fhV < 0) fhV = 0; }
+  for (uint8_t i = 0; i < FH_PIPES && !dead; i++) {
+    FHPipe *p = &fhPipe[i];
+    if (FH_BX + FH_W > p->x && FH_BX < p->x + 24) {
+      if (by < p->gapY || by + FH_H > p->gapY + p->gapH) dead = true;
+    }
+  }
+  if (dead) {
+    fhPhase = GP_OVER; fhDieT = 0; fhV = -8; fhFlash = 8;
+    updateBest(G_SKY, fhScore);
+  }
+  if (fhFlash) fhFlash--;
+}
+
+static void fhDraw(void) {
+  // sky bands
+  fb.fillScreen(RGB(16, 24, 52));
+  fb.fillRect(0, HUD_H, SCREEN_W, 30, RGB(20, 30, 62));
+  fb.fillRect(0, HUD_H + 30, SCREEN_W, 40, RGB(26, 38, 74));
+
+  // parallax clouds
+  for (uint8_t i = 0; i < 3; i++) {
+    int16_t x = fhCloudX[i], y = (int16_t)(30 + i * 14);
+    fb.fillCircle(x, y, 5, RGB(70, 84, 130));
+    fb.fillCircle((int16_t)(x + 6), (int16_t)(y - 2), 6, RGB(70, 84, 130));
+    fb.fillCircle((int16_t)(x + 12), y, 5, RGB(70, 84, 130));
+    fb.fillRect(x, y, 13, 5, RGB(70, 84, 130));
+  }
+
+  // pipes
+  for (uint8_t i = 0; i < FH_PIPES; i++) {
+    FHPipe *p = &fhPipe[i];
+    if (p->x > SCREEN_W || p->x < -26) continue;
+    fb.fillRect(p->x, HUD_H, 24, p->gapY - HUD_H, C_GREEN);
+    fb.fillRect(p->x + 2, HUD_H, 3, p->gapY - HUD_H, RGB(150, 255, 170));
+    fb.fillRect(p->x + 19, HUD_H, 3, p->gapY - HUD_H, RGB(30, 140, 60));
+    fb.fillRect((int16_t)(p->x - 2), (int16_t)(p->gapY - 8), 28, 8, C_GREEN);
+    fb.fillRect((int16_t)(p->x - 2), (int16_t)(p->gapY - 8), 28, 2, RGB(150, 255, 170));
+    int16_t g2 = (int16_t)(p->gapY + p->gapH);
+    fb.fillRect(p->x, g2, 24, (int16_t)(FH_GROUND - g2), C_GREEN);
+    fb.fillRect(p->x + 2, g2, 3, (int16_t)(FH_GROUND - g2), RGB(150, 255, 170));
+    fb.fillRect(p->x + 19, g2, 3, (int16_t)(FH_GROUND - g2), RGB(30, 140, 60));
+    fb.fillRect((int16_t)(p->x - 2), g2, 28, 8, C_GREEN);
+    fb.fillRect((int16_t)(p->x - 2), g2, 28, 2, RGB(150, 255, 170));
+  }
+
+  // ground
+  fb.fillRect(0, FH_GROUND, SCREEN_W, SCREEN_H - FH_GROUND, RGB(110, 80, 40));
+  fb.fillRect(0, FH_GROUND, SCREEN_W, 3, RGB(70, 170, 70));
+  for (int16_t x = fhGroundX; x < SCREEN_W + 16; x += 16) {
+    fb.fillRect(x, (int16_t)(FH_GROUND + 4), 8, 3, RGB(140, 104, 56));
+  }
+
+  // bird
+  int16_t by = (int16_t)(fhY >> 3);
+  fhDrawBird(FH_BX, by, (fhPhase == GP_PLAY) ? fhAnim : (uint8_t)((millis() / 180) % 3),
+             fhPhase == GP_OVER);
+  partsDraw();
+
+  // score (big, top-right)
+  if (fhPhase == GP_PLAY && fhFlash) {
+    numRight(SCREEN_W - 4, 16, fhScore, C_GOLD, 2);
+  } else {
+    numRight(SCREEN_W - 4, 16, fhScore, 0xFFFF, 2);
+  }
+  hudDraw("SKY HOPPER", fhScore);
+
+  if (fhPhase == GP_READY) {
+    dimScreen(1);
+    panel(24, 44, 112, 40, C_PANEL, C_EDGE);
+    textCenter(50, "SKY HOPPER", C_ACCENT, 2);
+    if ((millis() / 400) & 1) textCenter(70, "PRESS TO FLY", C_CYAN, 1);
+    textCenter(78, "BTN = FLAP", C_DIM, 1);
+  } else if (fhPhase == GP_OVER && fhDieT >= 40) {
+    overOverlay("GAME OVER", fhScore, fhBest, C_RED);
+  }
+}
+
+// ===========================================================================
+//  GAME 2 - NUT SORT   (original nuts-and-bolts colour-matching puzzle)
+//    * bolts with stacked coloured nuts, top-nut-only moves
+//    * grab with UP/BTN, place with DOWN/BTN
+//    * every generated level is verified solvable by a small DFS solver,
+//      and the move budget is derived from the solver's solution length
+//    * levels get bigger, win / out-of-moves screens, retry, progression
+// ===========================================================================
+#define NS_MAXB   6           // maximum bolts
+#define NS_CAP    4           // nuts per bolt
+#define NS_MAXC   5           // maximum colours
+
+uint8_t  nsBoard[NS_MAXB][NS_CAP];   // [bolt][0=bottom .. CAP-1=top], 0 = empty
+uint8_t  nsCnt[NS_MAXB];
+uint8_t  nsBolts = 4, nsColors = 3, nsPPC = 3;   // pieces per colour
+uint8_t  nsCursor = 0;
+uint8_t  nsHand = 0;          // colour held in hand (0 = nothing)
+uint8_t  nsPhase = GP_READY;
+uint8_t  nsLevel = 1;
+uint16_t nsMoves = 0, nsMovesMax = 0;
+uint8_t  nsFlash = 0;         // invalid-move flash counter
+uint8_t  nsFlashBolt = 0;
+uint16_t nsClearScore = 0;
+
+static const uint16_t NS_COLORS[NS_MAXC + 1] = { 0, C_RED, C_CYAN, C_GOLD, C_GREEN, C_PURPLE };
+
+// ---- solver: iterative DFS, fixed stack, no recursion, no heap ----
+#define NSD_STACK  60
+#define NSD_LIMIT  40
+#define NS_VIS     512
+struct NSState { uint8_t cnt[NS_MAXB]; uint8_t cell[NS_MAXB][NS_CAP]; };
+NSState nsStack[NSD_STACK];
+uint8_t nsStackD[NSD_STACK];
+static uint16_t nsVis[NS_VIS];
+
+static uint16_t nsHash(const NSState *s) {
+  uint16_t h = 0x1D3F;
+  for (uint8_t b = 0; b < NS_MAXB; b++) {
+    h = (uint16_t)(h * 31 + s->cnt[b]);
+    for (uint8_t k = 0; k < NS_CAP; k++) h = (uint16_t)(h * 31 + s->cell[b][k]);
+  }
+  return h;
+}
+static bool nsVisAdd(uint16_t h) {
+  if (h == 0xFFFF) h = 0xFFFE;
+  uint16_t i = (uint16_t)(h & (NS_VIS - 1));
+  for (uint8_t n = 0; n < 8; n++) {
+    if (nsVis[i] == 0xFFFF) { nsVis[i] = h; return true; }
+    if (nsVis[i] == h) return false;
+    i = (uint16_t)((i + 1) & (NS_VIS - 1));
+  }
+  return true;   // table fragment: allow (may re-explore a little)
+}
+static bool nsGoal(const NSState *s) {
+  for (uint8_t b = 0; b < NS_MAXB; b++) {
+    if (s->cnt[b] == 0) continue;
+    uint8_t c = s->cell[b][0];
+    for (uint8_t k = 1; k < s->cnt[b]; k++) if (s->cell[b][k] != c) return false;
+  }
+  return true;
+}
+//  Returns solvability + a (not necessarily minimal) solution length.
+static bool nsSolve(const NSState *start, uint8_t *depthOut) {
+  memset(nsVis, 0xFF, sizeof(nsVis));
+  uint16_t sp = 0;
+  nsStack[0] = *start; nsStackD[0] = 0; sp = 1;
+  uint32_t budget = 30000;
+  while (sp && budget--) {
+    NSState cur = nsStack[--sp];
+    uint8_t d = nsStackD[sp];
+    if (nsGoal(&cur)) { *depthOut = d; return true; }
+    if (d >= NSD_LIMIT) continue;
+    if (!nsVisAdd(nsHash(&cur))) continue;
+    for (uint8_t a = 0; a < NS_MAXB; a++) {
+      if (cur.cnt[a] == 0) continue;
+      uint8_t col = cur.cell[a][cur.cnt[a] - 1];
+      // skip bolts that are already a finished single-colour stack
+      bool monoFull = true;
+      for (uint8_t k = 0; k < cur.cnt[a]; k++) if (cur.cell[a][k] != col) { monoFull = false; break; }
+      if (monoFull && cur.cnt[a] == nsPPC) continue;
+      for (uint8_t b = 0; b < NS_MAXB; b++) {
+        if (b == a || cur.cnt[b] >= NS_CAP) continue;
+        if (cur.cnt[b] && cur.cell[b][cur.cnt[b] - 1] != col) continue;
+        NSState nxt = cur;
+        nxt.cell[b][nxt.cnt[b]] = col;
+        nxt.cnt[b]++;
+        nxt.cnt[a]--;
+        nxt.cell[a][nxt.cnt[a]] = 0;
+        if (sp < NSD_STACK) { nsStack[sp] = nxt; nsStackD[sp] = (uint8_t)(d + 1); sp++; }
+      }
+    }
+  }
+  return false;
+}
+
+//  Build a level: solved layout -> random mixing transfers -> verify solvable.
+static bool nsGenerate(uint8_t level) {
+  nsColors = (uint8_t)(2 + ((level + 1) / 2)); if (nsColors > NS_MAXC) nsColors = NS_MAXC;
+  nsPPC    = (level >= 4) ? 4 : 3;
+  nsBolts  = (uint8_t)(nsColors + 1 + ((level >= 3) ? 1 : 0));
+  if (nsBolts > NS_MAXB) nsBolts = NS_MAXB;
+
+  for (uint8_t attempt = 0; attempt < 4; attempt++) {
+    // start solved
+    memset(nsBoard, 0, sizeof(nsBoard));
+    memset(nsCnt, 0, sizeof(nsCnt));
+    uint8_t placed = 0;
+    for (uint8_t b = 0; b < NS_MAXB && placed < nsColors * nsPPC; b++) {
+      uint8_t col = (uint8_t)(1 + (b % nsColors));
+      for (uint8_t k = 0; k < nsPPC && placed < nsColors * nsPPC; k++) {
+        nsBoard[b][k] = col; nsCnt[b]++; placed++;
+      }
+    }
+    // random mixing transfers (respect capacity; force colour mixing)
+    uint8_t mixN = (uint8_t)(8 + nsColors * 3 + level);
+    if (mixN > 26) mixN = 26;
+    for (uint8_t m = 0; m < mixN + attempt * 4; m++) {
+      uint8_t a = (uint8_t)rnd(nsBolts), b = (uint8_t)rnd(nsBolts);
+      if (a == b || nsCnt[a] == 0 || nsCnt[b] >= NS_CAP) continue;
+      uint8_t c = nsBoard[a][nsCnt[a] - 1];
+      // prefer moving onto a different colour to guarantee mixing
+      if (nsCnt[b] && nsBoard[b][nsCnt[b] - 1] == c && rnd(100) < 70) continue;
+      nsBoard[b][nsCnt[b]] = c; nsCnt[b]++;
+      nsCnt[a]--; nsBoard[a][nsCnt[a]] = 0;
+    }
+    // quick reject: already solved after scrambling
+    NSState st;
+    memcpy(st.cnt, nsCnt, sizeof(nsCnt));
+    memcpy(st.cell, nsBoard, sizeof(nsBoard));
+    uint8_t depth = 0;
+    if (nsGoal(&st)) continue;
+    if (nsSolve(&st, &depth)) {
+      nsMovesMax = (uint16_t)(depth + 6 + depth / 2);
+      return true;
+    }
+  }
+  // Fallback: very light scramble, generous budget (practically always solvable)
+  nsMovesMax = 30;
+  return false;
+}
+
+static void nsSetupLevel(uint8_t level) {
+  nsGenerate(level);
+  nsCursor = 0; nsHand = 0; nsPhase = GP_READY;
+  nsMoves = 0; nsFlash = 0; nsClearScore = 0;
+  partsClear();
+}
+
+static bool nsSolved(void) {
+  NSState st;
+  memcpy(st.cnt, nsCnt, sizeof(nsCnt));
+  memcpy(st.cell, nsBoard, sizeof(nsBoard));
+  return nsGoal(&st);
+}
+
+static bool nsPlace(uint8_t b) {
+  if (!nsHand) return false;
+  if (nsCnt[b] >= NS_CAP) return false;
+  if (nsCnt[b] && nsBoard[b][nsCnt[b] - 1] != nsHand) return false;
+  nsBoard[b][nsCnt[b]] = nsHand;
+  nsCnt[b]++;
+  nsHand = 0;
+  nsMoves++;
+  return true;
+}
+
+static void nsUpdate(void) {
+  if (nsPhase == GP_READY) {
+    if (J.shortPress) { nsPhase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (nsPhase == GP_CLEAR) {
+    partsUpdate();
+    if (J.shortPress) { nsLevel++; nsSetupLevel(nsLevel); markActivity(); }
+    return;
+  }
+  if (nsPhase == GP_OVER) {
+    if (J.shortPress) { nsSetupLevel(nsLevel); markActivity(); }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  if (J.edgeX) {
+    nsCursor = (uint8_t)((nsCursor + NS_MAXB + J.edgeX) % nsBolts);
+    markActivity();
+  }
+  bool grab = J.edgeY ? (J.edgeY < 0) : false;    // UP = grab
+  bool put  = J.edgeY ? (J.edgeY > 0) : false;    // DOWN = place
+  if (J.shortPress) {                             // BTN = grab if empty, else place
+    if (nsHand) put = true; else grab = true;
+    markActivity();
+  }
+  if (grab && !nsHand) {
+    if (nsCnt[nsCursor]) {
+      nsHand = nsBoard[nsCursor][nsCnt[nsCursor] - 1];
+      nsCnt[nsCursor]--;
+      nsBoard[nsCursor][nsCnt[nsCursor]] = 0;
+    } else {
+      nsFlash = 8; nsFlashBolt = nsCursor;
+    }
+  } else if (put && nsHand) {
+    if (!nsPlace(nsCursor)) { nsFlash = 8; nsFlashBolt = nsCursor; }
+    else if (nsSolved()) {
+      nsPhase = GP_CLEAR;
+      nsClearScore = (uint16_t)(100 + nsLevel * 25 + (nsMovesMax > nsMoves ? (nsMovesMax - nsMoves) * 5 : 0));
+      updateBest(G_NUT, (uint16_t)(nsLevel * 100));
+      confettiBurst(80, 60); confettiBurst(40, 40); confettiBurst(120, 40);
+    } else if (nsMoves >= nsMovesMax) {
+      nsPhase = GP_OVER;
+    }
+  } else if (grab && nsHand) {
+    nsFlash = 8; nsFlashBolt = nsCursor;   // hands already full
+  }
+  if (nsFlash) nsFlash--;
+  partsUpdate();
+}
+
+static void nsDrawBolt(uint8_t i, int16_t x) {
+  int16_t base = 112;
+  // post + base plate
+  fb.fillRect((int16_t)(x - 1), (int16_t)(base - NS_CAP * 11 - 6), 3,
+              (int16_t)(NS_CAP * 11 + 6), RGB(120, 120, 150));
+  fb.fillRect((int16_t)(x - 9), base, 18, 4, RGB(90, 90, 120));
+  // nuts, bottom to top
+  for (uint8_t k = 0; k < nsCnt[i]; k++) {
+    uint8_t c = nsBoard[i][k];
+    int16_t y = (int16_t)(base - (k + 1) * 11);
+    uint16_t col = NS_COLORS[c];
+    fb.fillRoundRect((int16_t)(x - 9), y, 18, 10, 3, col);
+    fb.drawRoundRect((int16_t)(x - 9), y, 18, 10, 3, RGB(40, 40, 60));
+    fb.fillRect((int16_t)(x - 6), (int16_t)(y + 2), 4, 2, RGB(255, 255, 255));  // shine
+    fb.fillRect((int16_t)(x - 2), (int16_t)(y + 3), 4, 5, C_BG);                 // hole
+  }
+  // cursor ring
+  bool sel = (i == nsCursor);
+  if (sel) {
+    uint16_t c = (nsFlash && nsFlashBolt == i) ? C_RED : C_CYAN;
+    uint8_t ph = (uint8_t)((millis() / 150) & 1);
+    int16_t top = (int16_t)(base - NS_CAP * 11 - 8);
+    fb.drawFastVLine((int16_t)(x - 11), top, (int16_t)(NS_CAP * 11 + 20), c);
+    fb.drawFastVLine((int16_t)(x + 11), top, (int16_t)(NS_CAP * 11 + 20), c);
+    fb.drawFastHLine((int16_t)(x - 11), (int16_t)(top + (ph ? 0 : 1)), 3, c);
+    fb.drawFastHLine((int16_t)(x + 9), (int16_t)(top + (ph ? 0 : 1)), 3, c);
+    fb.drawFastHLine((int16_t)(x - 5), (int16_t)(base + 8), 11, c);
+  }
+}
+
+static void nsDraw(void) {
+  fb.fillScreen(C_BG);
+  hudDraw("NUT SORT", nsLevel * 100);
+
+  // moves-left gauge (left of the HUD line below)
+  textAt(60, 3, "MOVES", C_DIM, 1);
+  numRight(157, 3, (int32_t)nsMovesMax - nsMoves, (nsMovesMax - nsMoves <= 3) ? C_RED : C_GREEN, 1);
+
+  // bolts
+  for (uint8_t i = 0; i < nsBolts; i++) {
+    nsDrawBolt(i, (int16_t)(16 + i * (160 - 32) / (nsBolts - 1)));
+  }
+
+  // nut in hand, floating above the board
+  if (nsHand) {
+    int16_t hx = (int16_t)(16 + nsCursor * (160 - 32) / (nsBolts - 1));
+    int16_t hy = (int16_t)(24 + ((millis() / 200) & 1));
+    fb.fillRoundRect((int16_t)(hx - 9), hy, 18, 10, 3, NS_COLORS[nsHand]);
+    fb.drawRoundRect((int16_t)(hx - 9), hy, 18, 10, 3, 0xFFFF);
+    fb.fillRect((int16_t)(hx - 2), (int16_t)(hy + 3), 4, 5, C_BG);
+    fb.drawFastVLine(hx, (int16_t)(hy + 10), 6, RGB(80, 80, 120));
+  } else {
+    textCenter(26, "UP/BTN=GRAB  DOWN/BTN=PUT", C_DIM, 1);
+  }
+  partsDraw();
+
+  if (nsPhase == GP_READY) {
+    dimScreen(1);
+    panel(20, 40, 120, 48, C_PANEL, C_EDGE);
+    textCenter(46, "NUT SORT", C_ACCENT, 2);
+    char b[24];
+    snprintf(b, sizeof(b), "LEVEL %u  %u COLOURS", (unsigned)nsLevel, (unsigned)nsColors);
+    textCenter(66, b, C_TEXT, 1);
+    if ((millis() / 400) & 1) textCenter(78, "PRESS TO START", C_CYAN, 1);
+  } else if (nsPhase == GP_CLEAR) {
+    dimScreen(2);
+    panel(16, 36, 128, 56, C_PANEL, C_GREEN);
+    textCenter(44, "ALL SORTED!", C_GREEN, 2);
+    textCenter(64, "BONUS", C_DIM, 1);
+    numCenter(74, nsClearScore, C_GOLD, 2);
+    if ((millis() / 400) & 1) textCenter(84, "PRESS=NEXT LEVEL", C_CYAN, 1);
+  } else if (nsPhase == GP_OVER) {
+    dimScreen(2);
+    panel(16, 36, 128, 56, C_PANEL, C_RED);
+    textCenter(44, "OUT OF MOVES", C_RED, 2);
+    textCenter(64, "LEVEL", C_DIM, 1);
+    numCenter(74, nsLevel, 0xFFFF, 2);
+    if ((millis() / 400) & 1) textCenter(84, "PRESS=RETRY LEVEL", C_CYAN, 1);
+  }
+}

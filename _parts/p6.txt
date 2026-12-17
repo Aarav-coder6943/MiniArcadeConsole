@@ -1,0 +1,667 @@
+// ============================================================================
+//  PART 6 - GAME 5 "PIXEL BRAWL" (fighter) + GAME 6 "NOVA STRIKE" (shooter)
+// ============================================================================
+
+// ===========================================================================
+//  GAME 5 - PIXEL BRAWL   (simplified 2D fighter, one-button controls)
+//    * player vs AI: walk, jump, attack, block, knockback, hit-flash
+//    * attack cooldown + hitstop for readable combat feedback
+//    * health bars, KO sequence, victory / defeat, rematch
+//  Controls: L/R walk, UP jump, DOWN block, BTN attack
+// ===========================================================================
+#define FI_GROUND  104
+#define FI_STATES  7
+#define FI_IDLE 0
+#define FI_WALK 1
+#define FI_JUMP 2
+#define FI_ATK  3
+#define FI_BLK  4
+#define FI_HIT  5
+#define FI_KO   6
+
+struct Fighter {
+  int16_t x, y;         // centre X, feet Y
+  int8_t  vx, vy;
+  uint8_t hp;
+  uint8_t state;
+  uint8_t animT;        // frames in current state
+  uint8_t atkCd;
+  int8_t  face;         // +1 = facing right
+  uint8_t flash;        // white flash frames when hit
+  bool    hitDone;      // current attack already connected?
+  uint8_t walkT;
+};
+Fighter fP, fO;
+uint8_t fiPhase = GP_READY;
+uint8_t fiHitStop = 0;
+uint8_t fiAiT = 0;
+uint8_t fiRoundT = 0;
+bool    fiPlayerWon = false;
+
+static void fiReset(void) {
+  fP.x = 44;  fP.y = FI_GROUND; fP.hp = 100; fP.state = FI_IDLE; fP.face = 1;
+  fO.x = 116; fO.y = FI_GROUND; fO.hp = 100; fO.state = FI_IDLE; fP.face = 1;
+  fO.face = -1;
+  fP.vx = fP.vy = fO.vx = fO.vy = 0;
+  fP.animT = fO.animT = 0; fP.atkCd = fO.atkCd = 0;
+  fP.flash = fO.flash = 0; fP.walkT = fO.walkT = 0;
+  fP.hitDone = fO.hitDone = false;
+  fiHitStop = 0; fiAiT = 0; fiRoundT = 0;
+  partsClear();
+}
+static void fiInit(void) {
+  fiReset();
+  fiPhase = GP_READY;
+}
+
+static void fiStartAttack(Fighter *f) {
+  if (f->atkCd || f->state == FI_HIT || f->state == FI_KO || f->state == FI_ATK) return;
+  if (f->state == FI_BLK) return;
+  f->state = FI_ATK; f->animT = 0; f->hitDone = false;
+  f->atkCd = 26;
+}
+static void fiApplyHit(Fighter *victim, int8_t dir, uint8_t dmg) {
+  bool blocked = (victim->state == FI_BLK && victim->y >= FI_GROUND);
+  uint8_t real = blocked ? (uint8_t)(dmg / 5) : dmg;
+  if (victim->hp > real) victim->hp = (uint8_t)(victim->hp - real); else victim->hp = 0;
+  victim->flash = 5;
+  victim->state = blocked ? FI_BLK : FI_HIT;
+  victim->animT = 0;
+  if (!blocked) {
+    victim->vx = (int8_t)(dir * 4);
+    victim->vy = -2;
+    fiHitStop = 5;
+    shakeAdd(3);
+    for (uint8_t i = 0; i < 4; i++)
+      partsSpawn(PT_SPARK, (int16_t)(victim->x), (int16_t)(victim->y - 16),
+                 (int8_t)((int8_t)rnd(5) - 2), (int8_t)((int8_t)rnd(3) - 1), 14);
+  } else {
+    victim->vx = (int8_t)(dir * 1);
+    for (uint8_t i = 0; i < 2; i++)
+      partsSpawn(PT_SPARK, (int16_t)(victim->x + dir * -6), (int16_t)(victim->y - 14),
+                 (int8_t)(dir * -1), 0, 10);
+  }
+}
+
+//  Returns true when the attack connects (checks both directions).
+static bool fiTryHit(Fighter *atk, Fighter *def) {
+  if (atk->hitDone || atk->state != FI_ATK) return false;
+  if (atk->animT < 4 || atk->animT > 9) return false;
+  int16_t hx = (int16_t)(atk->x + atk->face * 6);
+  int16_t hw = 16;
+  int16_t hy = (int16_t)(atk->y - 22), hh = 16;
+  if (hx < def->x + 7 && hx + hw > def->x - 7 &&
+      hy < def->y && hy + hh > def->y - 24) {
+    atk->hitDone = true;
+    fiApplyHit(def, atk->face, 10);
+    return true;
+  }
+  return false;
+}
+
+static void fiFighterPhysics(Fighter *f) {
+  // gravity
+  if (f->y < FI_GROUND || f->vy < 0) {
+    f->vy = (int8_t)(f->vy + 1); if (f->vy > 5) f->vy = 5;
+    f->y = (int16_t)(f->y + f->vy);
+    if (f->y >= FI_GROUND) { f->y = FI_GROUND; f->vy = 0; if (f->state == FI_JUMP) f->state = FI_IDLE; }
+  } else f->vy = 0;
+  // horizontal
+  f->x = (int16_t)(f->x + f->vx);
+  if (f->vx && f->y >= FI_GROUND && f->state != FI_HIT) {
+    if (f->vx > 0) f->vx--; else f->vx++;
+  } else if (f->state != FI_HIT && f->y >= FI_GROUND) {
+    f->vx = 0;
+  }
+  f->x = (int16_t)clampi(f->x, 10, 150);
+  if (f->atkCd) f->atkCd--;
+  if (f->flash) f->flash--;
+  f->animT++;
+  // state timeouts
+  if (f->state == FI_ATK && f->animT > 16) { f->state = FI_IDLE; f->animT = 0; }
+  if (f->state == FI_HIT && f->animT > 14) { f->state = FI_IDLE; f->animT = 0; }
+}
+
+static void fiAI(void) {
+  if (fO.state == FI_KO || fO.state == FI_HIT) return;
+  // keep walking continuously between decisions (velocity decays each frame)
+  if (fO.state == FI_WALK && fO.y >= FI_GROUND) fO.vx = (int8_t)(fO.face * 2);
+  int16_t d = (int16_t)(fP.x - fO.x);
+  int16_t ad = (d < 0) ? -d : d;
+  if (fP.x != fO.x) fO.face = (d > 0) ? 1 : -1;
+
+  if (--fiAiT) return;
+  fiAiT = (uint8_t)(14 + rnd(14));
+
+  bool playerAtk = (fP.state == FI_ATK && fP.animT < 10);
+  if (playerAtk && ad < 30 && rnd(100) < 55 && fO.y >= FI_GROUND && fO.atkCd > 8) {
+    fO.state = FI_BLK; fO.animT = 0;                       // block the incoming hit
+    return;
+  }
+  if (ad > 26) {                                           // approach
+    fO.state = FI_WALK;
+    fO.vx = (int8_t)(fO.face * 2);
+    if (rnd(100) < 8 && fO.y >= FI_GROUND) { fO.vy = -5; fO.state = FI_JUMP; }
+  } else if (ad < 13 && rnd(100) < 25) {                   // create space
+    fO.state = FI_WALK;
+    fO.vx = (int8_t)(-fO.face * 2);
+  } else if (fO.atkCd == 0 && rnd(100) < 70) {             // strike
+    fiStartAttack(&fO);
+    fO.state = FI_WALK;
+  } else if (fO.state == FI_WALK && ad < 20) {
+    fO.state = FI_IDLE;
+  }
+}
+
+static void fiUpdate(void) {
+  if (fiPhase == GP_READY) {
+    if (J.shortPress) { fiReset(); fiPhase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (fiPhase == GP_OVER) {
+    partsUpdate();
+    fiFighterPhysics(&fP);
+    fiFighterPhysics(&fO);
+    if (J.shortPress) { fiReset(); fiPhase = GP_PLAY; markActivity(); }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  markActivity();
+
+  if (fiHitStop) { fiHitStop--; partsUpdate(); return; }   // brief combat freeze
+
+  // --- player control ---
+  bool pGrounded = (fP.y >= FI_GROUND);
+  if (fP.state != FI_HIT && fP.state != FI_ATK && fP.state != FI_KO) {
+    if (J.dirY > 0 && pGrounded) {                        // block
+      if (fP.state != FI_BLK) { fP.state = FI_BLK; fP.animT = 0; }
+      fP.vx = 0;
+    } else if (fP.state == FI_BLK) {
+      fP.state = FI_IDLE; fP.animT = 0;
+    } else if (J.dirX && pGrounded) {
+      fP.state = FI_WALK;
+      fP.vx = (int8_t)(J.dirX * 2);
+      fP.face = (J.dirX > 0) ? 1 : -1;
+      fP.walkT++;
+    } else if (pGrounded && fP.state == FI_WALK) {
+      fP.state = FI_IDLE; fP.animT = 0;
+    }
+    if (J.press) fiStartAttack(&fP);
+    if ((J.edgeY < 0) && pGrounded && fP.state != FI_BLK) {
+      fP.vy = -5; fP.state = FI_JUMP; fP.animT = 0;
+    }
+  }
+
+  // --- AI ---
+  fiAI();
+
+  // --- physics ---
+  fiFighterPhysics(&fP);
+  fiFighterPhysics(&fO);
+
+  // keep fighters from overlapping
+  if (fP.x + 8 > fO.x - 8 && fP.y >= FI_GROUND && fO.y >= FI_GROUND) {
+    int16_t push = (int16_t)((fP.x + fO.x) / 2);
+    fP.x = (int16_t)clampi((int16_t)(push - 8), 10, 150);
+    fO.x = (int16_t)clampi((int16_t)(push + 8), 10, 150);
+  }
+
+  // --- hits ---
+  fiTryHit(&fP, &fO);
+  fiTryHit(&fO, &fP);
+  partsUpdate();
+
+  // --- KO check ---
+  if (fO.hp == 0 && fO.state != FI_KO) {
+    fO.state = FI_KO; fO.animT = 0; fO.vy = -3;
+    fiPlayerWon = true; fiPhase = GP_OVER; fiRoundT = 6;
+    updateBest(G_BRAWL, 1);
+    confettiBurst(fO.x, (int16_t)(fO.y - 10));
+  }
+  if (fP.hp == 0 && fP.state != FI_KO) {
+    fP.state = FI_KO; fP.animT = 0; fP.vy = -3;
+    fiPlayerWon = false; fiPhase = GP_OVER; fiRoundT = 6;
+  }
+  if (fiRoundT) fiRoundT--;       // KO white-flash countdown
+}
+
+static void fiDrawFighter(Fighter *f, uint16_t body, uint16_t trim) {
+  int16_t x = f->x, feet = f->y;
+  if (f->flash && (f->flash & 1)) { body = 0xFFFF; trim = 0xFFFF; }
+  int16_t lean = 0;
+  if (f->state == FI_HIT) lean = (int16_t)(-f->face * 2);
+  if (f->state == FI_ATK && f->animT >= 4 && f->animT <= 9) lean = (int16_t)(f->face * 1);
+
+  if (f->state == FI_KO) {
+    // lying down
+    fb.fillRoundRect((int16_t)(x - 12), (int16_t)(feet - 8), 24, 8, 3, body);
+    fb.fillCircle((int16_t)(x - f->face * 12), (int16_t)(feet - 6), 5, RGB(255, 214, 176));
+    return;
+  }
+
+  int16_t hx = (int16_t)(x + lean);
+  // legs
+  if (f->state == FI_JUMP) {
+    fb.fillRect((int16_t)(hx - 4), (int16_t)(feet - 7), 3, 4, trim);
+    fb.fillRect((int16_t)(hx + 1), (int16_t)(feet - 7), 3, 4, trim);
+  } else if (f->state == FI_WALK && (f->walkT & 4)) {
+    fb.fillRect((int16_t)(hx - 5), (int16_t)(feet - 7), 3, 7, trim);
+    fb.fillRect((int16_t)(hx + 2), (int16_t)(feet - 7), 3, 7, trim);
+  } else {
+    fb.fillRect((int16_t)(hx - 4), (int16_t)(feet - 7), 3, 7, trim);
+    fb.fillRect((int16_t)(hx + 1), (int16_t)(feet - 7), 3, 7, trim);
+  }
+  // torso
+  fb.fillRect((int16_t)(hx - 5), (int16_t)(feet - 19), 10, 13, body);
+  fb.fillRect((int16_t)(hx - 5), (int16_t)(feet - 19), 10, 2, trim);
+  // head + headband
+  fb.fillRect((int16_t)(hx - 4), (int16_t)(feet - 27), 8, 8, RGB(255, 214, 176));
+  fb.fillRect((int16_t)(hx - 4), (int16_t)(feet - 27), 8, 2, trim);
+  fb.drawPixel((int16_t)(hx + f->face * 2), (int16_t)(feet - 23), P_EYE);
+  // arms / attack / block
+  if (f->state == FI_ATK && f->animT >= 4 && f->animT <= 9) {
+    fb.fillRect((int16_t)(hx + f->face * 4), (int16_t)(feet - 17), 8, 4, body);
+    fb.fillCircle((int16_t)(hx + f->face * 13), (int16_t)(feet - 15), 3, trim);
+  } else if (f->state == FI_BLK) {
+    fb.fillRect((int16_t)(hx + f->face * 3), (int16_t)(feet - 20), 4, 13, trim);
+    fb.fillRect((int16_t)(hx + f->face * 6), (int16_t)(feet - 18), 3, 9, body);
+  } else if (f->state == FI_ATK) {
+    fb.fillRect((int16_t)(hx + f->face * 3), (int16_t)(feet - 17), 4, 8, body);
+  } else {
+    fb.fillRect((int16_t)(hx + f->face * 5), (int16_t)(feet - 18), 4, 9, body);
+    fb.fillRect((int16_t)(hx - f->face * 7), (int16_t)(feet - 18), 4, 9, body);
+  }
+}
+
+static void fiDraw(void) {
+  fb.fillScreen(RGB(16, 12, 26));
+  // dojo backdrop: wall + floor + lanterns
+  fb.fillRect(0, 12, SCREEN_W, FI_GROUND - 12, RGB(30, 22, 44));
+  for (uint8_t i = 0; i < 4; i++) {
+    fb.fillRect((int16_t)(6 + i * 42), 26, 26, 20, RGB(38, 28, 56));
+    fb.drawRect((int16_t)(6 + i * 42), 26, 26, 20, RGB(50, 38, 70));
+  }
+  fb.fillRect(0, FI_GROUND, SCREEN_W, SCREEN_H - FI_GROUND, RGB(70, 48, 34));
+  fb.fillRect(0, FI_GROUND, SCREEN_W, 2, RGB(96, 68, 46));
+  for (int16_t x = 0; x < SCREEN_W; x += 20) fb.drawFastVLine(x, (int16_t)(FI_GROUND + 2), 12, RGB(58, 40, 30));
+  // lanterns
+  uint8_t lp = (uint8_t)((millis() / 300) & 1);
+  fb.fillCircle(20, 20, 4, lp ? C_RED : RGB(200, 90, 60));
+  fb.fillRect(19, 14, 3, 3, C_GOLD);
+  fb.fillCircle(140, 20, 4, lp ? RGB(200, 90, 60) : C_RED);
+  fb.fillRect(139, 14, 3, 3, C_GOLD);
+
+  fiDrawFighter(&fO, C_RED, RGB(140, 40, 60));
+  fiDrawFighter(&fP, C_CYAN, RGB(40, 110, 150));
+  partsDraw();
+
+  // HUD: health bars
+  fb.fillRect(0, 0, SCREEN_W, 11, C_PANEL);
+  fb.fillRect(0, 11, SCREEN_W, 1, C_EDGE);
+  textAt(2, 2, "YOU", C_CYAN, 1);
+  textAt(144, 2, "RIV", C_RED, 1);
+  barDraw(20, 3, 54, 6, (int16_t)(fP.hp * 54 / 100),
+          (fP.hp > 40) ? C_GREEN : (fP.hp > 20 ? C_GOLD : C_RED), RGB(40, 40, 56));
+  barDraw(86, 3, 54, 6, (int16_t)(fO.hp * 54 / 100),
+          (fO.hp > 40) ? C_GREEN : (fO.hp > 20 ? C_GOLD : C_RED), RGB(40, 40, 56));
+  fb.drawFastHLine(80, 0, 1, C_EDGE);
+  fb.drawFastVLine(79, 0, 11, C_EDGE);
+  fb.drawFastVLine(81, 0, 11, C_EDGE);
+  // versus diamond
+  fb.fillCircle(80, 5, 2, C_GOLD);
+
+  if (fiPhase == GP_READY) {
+    dimScreen(1);
+    panel(16, 36, 128, 56, C_PANEL, C_EDGE);
+    textCenter(42, "PIXEL BRAWL", C_ACCENT, 2);
+    textCenter(62, "L/R MOVE UP JUMP", C_TEXT, 1);
+    textCenter(70, "DOWN BLOCK BTN HIT", C_TEXT, 1);
+    if ((millis() / 400) & 1) textCenter(82, "PRESS TO FIGHT", C_CYAN, 1);
+  } else if (fiPhase == GP_OVER) {
+    if (fiRoundT) flashOverlay(fiRoundT);        // KO impact white-out
+    dimScreen(2);
+    panel(20, 40, 120, 48, C_PANEL, fiPlayerWon ? C_GREEN : C_RED);
+    textCenter(46, fiPlayerWon ? "VICTORY!" : "DEFEAT...",
+               fiPlayerWon ? C_GREEN : C_RED, 2);
+    textCenter(66, fiPlayerWon ? "K.O.!" : "TRY AGAIN", C_DIM, 1);
+    if ((millis() / 400) & 1) textCenter(78, "PRESS=REMATCH", C_CYAN, 1);
+  }
+}
+
+// ===========================================================================
+//  GAME 6 - NOVA STRIKE   (original space shooter with boss waves)
+//    * fixed-size pools for ships, player shots, enemy shots (no heap)
+//    * enemy formations that shift + descend, wave progression
+//    * boss every 3rd wave, lives with invincibility blink, score
+//  Controls: joystick moves, BTN fires (one shot per press; tap fast)
+// ===========================================================================
+#define SS_PSHOTS 6
+#define SS_ESHOTS 8
+#define SS_EN     12
+
+struct SsShot { int16_t x, y; int8_t vx, vy; bool mine; bool alive; };
+SsShot ssShot[SS_PSHOTS + SS_ESHOTS];
+struct SsEn { int16_t x, y; uint8_t type; uint8_t hp; bool alive; };
+SsEn ssEn[SS_EN];
+uint8_t ssPhase = GP_READY;
+int16_t ssPX = 74, ssPY = 106;
+uint8_t ssLives = 3, ssWave = 1;
+uint16_t ssScore = 0;
+uint8_t ssFireCd = 0, ssInv = 0, ssSpawnT = 0;
+int16_t ssFormX = 0;         // formation horizontal offset
+int8_t  ssFormDir = 1;
+int16_t ssFormT = 0;         // descent accumulator
+uint8_t ssWaveGap = 0;       // pause between waves
+bool    ssBoss = false;
+int16_t ssBossX = 60, ssBossY = 26;
+uint8_t ssBossHp = 0, ssBossMax = 0, ssBossT = 0;
+uint8_t ssDeadT = 0;
+
+static void ssClearShots(void) { memset(ssShot, 0, sizeof(ssShot)); }
+
+static bool ssFire(bool mine, int16_t x, int16_t y, int8_t vx, int8_t vy) {
+  uint8_t n = mine ? SS_PSHOTS : SS_ESHOTS;
+  uint8_t off = mine ? 0 : SS_PSHOTS;
+  for (uint8_t i = 0; i < n; i++) {
+    if (!ssShot[off + i].alive) {
+      ssShot[off + i].alive = true;
+      ssShot[off + i].mine = mine;
+      ssShot[off + i].x = x; ssShot[off + i].y = y;
+      ssShot[off + i].vx = vx; ssShot[off + i].vy = vy;
+      return true;
+    }
+  }
+  return false;
+}
+
+static void ssSpawnWave(uint8_t wave) {
+  memset(ssEn, 0, sizeof(ssEn));
+  ssBoss = false;
+  if (wave % 3 == 0) {                       // boss wave
+    ssBoss = true;
+    ssBossMax = (uint8_t)(20 + wave * 5);
+    ssBossHp = ssBossMax;
+    ssBossX = 60; ssBossY = 24; ssBossT = 0;
+    return;
+  }
+  uint8_t rows = (wave >= 3) ? 3 : 2;
+  uint8_t cols = 4;
+  uint8_t typeBase = (uint8_t)((wave - 1) / 2);
+  for (uint8_t r = 0; r < rows; r++) {
+    for (uint8_t c = 0; c < cols; c++) {
+      uint8_t i = (uint8_t)(r * cols + c);
+      if (i >= SS_EN) break;
+      ssEn[i].alive = true;
+      ssEn[i].type = (uint8_t)((r + typeBase) % 3);
+      ssEn[i].hp = (uint8_t)(1 + (ssEn[i].type == 2 && wave > 2 ? 1 : 0));
+      ssEn[i].x = (int16_t)(30 + c * 28);
+      ssEn[i].y = (int16_t)(24 + r * 20);
+    }
+  }
+  ssFormX = 0; ssFormDir = 1; ssFormT = 0;
+}
+
+static void ssInit(void) {
+  ssPhase = GP_READY; ssPX = 74; ssPY = 106; ssLives = 3; ssWave = 1;
+  ssScore = 0; ssFireCd = 0; ssInv = 0; ssWaveGap = 0; ssDeadT = 0;
+  ssClearShots();
+  ssSpawnWave(1);
+  partsClear();
+}
+
+static void ssHitPlayer(void) {
+  if (ssInv || ssPhase != GP_PLAY) return;
+  ssLives--;
+  ssInv = 90; ssDeadT = 0;
+  shakeAdd(3);
+  for (uint8_t i = 0; i < 5; i++)
+    partsSpawn(PT_SMOKE, (int16_t)(ssPX + 5), (int16_t)(ssPY + 4),
+               (int8_t)((int8_t)rnd(5) - 2), (int8_t)((int8_t)rnd(3) - 1), 20);
+  if (ssLives == 0) { ssPhase = GP_OVER; updateBest(G_SPACE, ssScore); }
+}
+
+static void ssUpdate(void) {
+  if (ssPhase == GP_READY) {
+    if (J.shortPress) { ssPhase = GP_PLAY; markActivity(); }
+    return;
+  }
+  if (ssPhase == GP_OVER) {
+    partsUpdate();
+    if (J.shortPress) { ssInit(); markActivity(); }
+    return;
+  }
+
+  // ---- GP_PLAY ----
+  markActivity();
+
+  if (ssWaveGap) {                       // inter-wave breather
+    ssWaveGap--;
+    partsUpdate();
+    return;
+  }
+
+  if (ssFireCd) ssFireCd--;
+  if (ssInv) ssInv--;
+
+  // movement (digital, 8 directions)
+  int8_t mx = J.dirX, my = J.dirY;
+  ssPX = (int16_t)clampi((int16_t)(ssPX + mx * 3), 2, SCREEN_W - 13);
+  ssPY = (int16_t)clampi((int16_t)(ssPY + my * 3), 16, SCREEN_H - 11);
+
+  // fire (one shot per press, short cooldown)
+  if (J.press && ssFireCd == 0) {
+    if (ssFire(true, (int16_t)(ssPX + 5), ssPY, 0, -4)) ssFireCd = 8;
+    else ssFireCd = 8;
+  }
+
+  // ---- boss ----
+  if (ssBoss) {
+    ssBossT++;
+    ssBossX = (int16_t)(44 + ((ssBossT & 63) < 32 ? (ssBossT & 31) * 2 : (63 - (ssBossT & 63)) * 2) / 1);
+    ssBossX = (int16_t)clampi(ssBossX, 6, SCREEN_W - 52);
+    if ((ssBossT % (uint8_t)(46 - (ssBossHp > ssBossMax / 2 ? 0 : 10))) == 0) {
+      ssFire(false, (int16_t)(ssBossX + 16), (int16_t)(ssBossY + 20), 0, 3);
+      ssFire(false, (int16_t)(ssBossX + 16), (int16_t)(ssBossY + 20), -2, 3);
+      ssFire(false, (int16_t)(ssBossX + 16), (int16_t)(ssBossY + 20), 2, 3);
+    }
+  } else {
+    // formation: shift side to side, descend slowly
+    ssFormX = (int16_t)(ssFormX + ssFormDir);
+    if (ssFormX > 18) { ssFormDir = -1; ssFormT += 4; }
+    if (ssFormX < -18) { ssFormDir = 1; ssFormT += 4; }
+    // enemies shoot
+    if ((uint8_t)rnd(90) < (uint8_t)(2 + ssWave)) {
+      uint8_t cand[SS_EN]; uint8_t n = 0;
+      for (uint8_t i = 0; i < SS_EN; i++) if (ssEn[i].alive) cand[n++] = i;
+      if (n) {
+        uint8_t pick = cand[rnd(n)];
+        // only bottom-most of each column fires (classic feel)
+        bool bottom = true;
+        for (uint8_t i = 0; i < SS_EN; i++)
+          if (ssEn[i].alive && ssEn[i].x == ssEn[pick].x && ssEn[i].y > ssEn[pick].y) bottom = false;
+        if (bottom) ssFire(false, (int16_t)(ssEn[pick].x + 4), (int16_t)(ssEn[pick].y + 8), 0, 2);
+      }
+    }
+  }
+
+  // ---- shots ----
+  for (uint8_t i = 0; i < SS_PSHOTS + SS_ESHOTS; i++) {
+    SsShot *s = &ssShot[i];
+    if (!s->alive) continue;
+    s->x = (int16_t)(s->x + s->vx);
+    s->y = (int16_t)(s->y + s->vy);
+    if (s->y < 10 || s->y > SCREEN_H + 4 || s->x < -4 || s->x > SCREEN_W + 4) { s->alive = false; continue; }
+
+    if (s->mine) {
+      // vs boss
+      if (ssBoss && s->x + 2 > ssBossX && s->x < ssBossX + 46 &&
+          s->y + 3 > ssBossY && s->y < ssBossY + 22) {
+        s->alive = false;
+        if (ssBossHp) ssBossHp--;
+        partsSpawn(PT_SPARK, s->x, s->y, 0, 0, 8);
+        if (ssBossHp == 0) {
+          ssScore = (uint16_t)(ssScore + 500);
+          shakeAdd(4);
+          for (uint8_t k = 0; k < 8; k++)
+            partsSpawn(PT_SMOKE, (int16_t)(ssBossX + rnd(46)), (int16_t)(ssBossY + rnd(22)),
+                       (int8_t)((int8_t)rnd(5) - 2), (int8_t)((int8_t)rnd(3) - 1), 26);
+          ssBoss = false;
+          ssScore = (uint16_t)(ssScore + 100);
+          ssWave++;
+          ssWaveGap = 50;
+          ssSpawnWave(ssWave);
+        }
+        continue;
+      }
+      // vs enemies
+      for (uint8_t e = 0; e < SS_EN; e++) {
+        if (!ssEn[e].alive) continue;
+        int16_t ex = (int16_t)(ssEn[e].x + ssFormX);
+        if (s->x + 2 > ex && s->x < ex + 9 && s->y + 3 > ssEn[e].y && s->y < ssEn[e].y + 9) {
+          s->alive = false;
+          if (ssEn[e].hp) ssEn[e].hp--;
+          if (ssEn[e].hp == 0) {
+            ssEn[e].alive = false;
+            ssScore = (uint16_t)(ssScore + (ssEn[e].type == 2 ? 40 : (ssEn[e].type == 1 ? 30 : 20)));
+            for (uint8_t k = 0; k < 3; k++)
+              partsSpawn(PT_SPARK, (int16_t)(ex + 4), (int16_t)(ssEn[e].y + 4),
+                         (int8_t)((int8_t)rnd(3) - 1), 0, 12);
+            // wave cleared?
+            bool any = false;
+            for (uint8_t q = 0; q < SS_EN; q++) if (ssEn[q].alive) any = true;
+            if (!any) {
+              ssScore = (uint16_t)(ssScore + 100);
+              ssWave++;
+              ssWaveGap = 50;
+              ssSpawnWave(ssWave);
+            }
+          }
+          break;
+        }
+      }
+    } else {
+      // enemy shot vs player
+      if (s->x + 2 > ssPX && s->x < ssPX + 11 && s->y + 3 > ssPY && s->y < ssPY + 9) {
+        s->alive = false;
+        ssHitPlayer();
+      }
+    }
+  }
+
+  // body collisions
+  if (!ssInv) {
+    for (uint8_t e = 0; e < SS_EN; e++) {
+      if (!ssEn[e].alive) continue;
+      int16_t ex = (int16_t)(ssEn[e].x + ssFormX);
+      if (ssPX + 11 > ex && ssPX < ex + 9 && ssPY + 9 > ssEn[e].y && ssPY < ssEn[e].y + 9) {
+        ssHitPlayer(); ssEn[e].alive = false; break;
+      }
+      if (ssEn[e].y + (ssFormT >> 4) > SCREEN_H - 4) { ssHitPlayer(); }
+    }
+    if (ssBoss && ssPX + 11 > ssBossX && ssPX < ssBossX + 46 &&
+        ssPY + 9 > ssBossY && ssPY < ssBossY + 22) ssHitPlayer();
+  }
+
+  // formation slow descent over the course of the wave is applied in draw
+  partsUpdate();
+}
+
+static void ssDrawEnemy(int16_t x, int16_t y, uint8_t type, uint8_t frame) {
+  uint16_t col = (type == 0) ? C_PINK : ((type == 1) ? C_CYAN : C_GREEN);
+  if (type == 0) {
+    fb.fillRect(x, y + 2, 9, 5, col);
+    fb.fillRect((int16_t)(x + 2), y, 5, 9, col);
+    fb.drawPixel((int16_t)(x + 2 + frame), (int16_t)(y + 4), P_EYE);
+    fb.drawPixel((int16_t)(x + 6 - frame), (int16_t)(y + 4), P_EYE);
+    fb.fillRect(x, (int16_t)(y + 8), 2, 1, col);
+    fb.fillRect((int16_t)(x + 7), (int16_t)(y + 8), 2, 1, col);
+  } else if (type == 1) {
+    fb.fillRect((int16_t)(x + 1), y + 1, 7, 6, col);
+    fb.fillRect(x, (int16_t)(y + 3), 9, 3, col);
+    fb.drawPixel((int16_t)(x + 3), (int16_t)(y + 3), P_EYE);
+    fb.drawPixel((int16_t)(x + 6), (int16_t)(y + 3), P_EYE);
+    fb.fillRect(x, (int16_t)(y + 7), 2, 2, col);
+    fb.fillRect((int16_t)(x + 7), (int16_t)(y + 7), 2, 2, col);
+  } else {
+    fb.fillRect((int16_t)(x + 2), y, 5, 3, col);
+    fb.fillRect(x, (int16_t)(y + 3), 9, 4, col);
+    fb.fillRect((int16_t)(x + 1), (int16_t)(y + 7), 2, 2, col);
+    fb.fillRect((int16_t)(x + 6), (int16_t)(y + 7), 2, 2, col);
+    fb.drawPixel((int16_t)(x + 4), (int16_t)(y + 4), P_EYE);
+  }
+}
+
+static void ssDraw(void) {
+  fb.fillScreen(RGB(6, 6, 18));
+  // starfield (two parallax layers, pseudo-random but fixed)
+  for (uint8_t i = 0; i < 24; i++) {
+    uint8_t sx = (uint8_t)((i * 37 + 5) % SCREEN_W);
+    uint8_t sy = (uint8_t)((i * 53 + 11) % SCREEN_H);
+    uint16_t c = ((millis() / 250 + i) & 1) ? RGB(190, 190, 230) : RGB(90, 90, 140);
+    uint8_t spd = (i & 1) ? 22 : 60;      // two parallax speeds while playing
+    uint8_t fall = (ssPhase == GP_PLAY) ? (uint8_t)((millis() / spd) % SCREEN_H) : 0;
+    fb.drawPixel(sx, (int16_t)((sy + fall) % SCREEN_H), c);
+  }
+
+  // enemies
+  uint8_t frame = (uint8_t)((millis() / 300) & 1);
+  for (uint8_t e = 0; e < SS_EN; e++) {
+    if (!ssEn[e].alive) continue;
+    int16_t ex = (int16_t)(ssEn[e].x + ssFormX);
+    int16_t ey = (int16_t)(ssEn[e].y + (ssFormT >> 4) * 3);
+    ssDrawEnemy(ex, ey, ssEn[e].type, frame);
+  }
+
+  // boss
+  if (ssBoss) {
+    fb.fillRoundRect(ssBossX, ssBossY, 46, 20, 5, RGB(120, 60, 200));
+    fb.drawRoundRect(ssBossX, ssBossY, 46, 20, 5, C_PURPLE);
+    fb.fillCircle((int16_t)(ssBossX + 12), (int16_t)(ssBossY + 10), 3, C_RED);
+    fb.fillCircle((int16_t)(ssBossX + 34), (int16_t)(ssBossY + 10), 3, C_RED);
+    fb.fillRect((int16_t)(ssBossX + 18), (int16_t)(ssBossY + 14), 10, 3, RGB(60, 30, 110));
+    // boss health bar under HUD
+    barDraw(30, 14, 100, 4, (int16_t)(ssBossHp * 100 / ssBossMax), C_PURPLE, RGB(40, 40, 56));
+  }
+
+  // shots
+  for (uint8_t i = 0; i < SS_PSHOTS + SS_ESHOTS; i++) {
+    if (!ssShot[i].alive) continue;
+    if (ssShot[i].mine) fb.fillRect(ssShot[i].x, ssShot[i].y, 2, 5, C_GOLD);
+    else fb.fillRect(ssShot[i].x, ssShot[i].y, 3, 5, C_PINK);
+  }
+
+  // player ship (blink while invincible)
+  if (!(ssInv && (ssInv & 3))) {
+    int16_t x = ssPX, y = ssPY;
+    fb.fillTriangle((int16_t)(x + 5), y, x, (int16_t)(y + 9), (int16_t)(x + 10), (int16_t)(y + 9), C_CYAN);
+    fb.fillRect((int16_t)(x + 4), (int16_t)(y + 4), 3, 4, RGB(30, 80, 120));
+    fb.fillTriangle((int16_t)(x + 3), (int16_t)(y + 9), (int16_t)(x + 7), (int16_t)(y + 9),
+                    (int16_t)(x + 5), (int16_t)(y + 13 - ((millis() / 90) & 1) * 2), C_ACCENT);
+  }
+  partsDraw();
+
+  hudDraw("NOVA STRIKE", ssScore);
+  for (uint8_t i = 0; i < ssLives; i++)
+    fb.fillTriangle((int16_t)(118 + i * 8), 2, (int16_t)(115 + i * 8), 8,
+                    (int16_t)(121 + i * 8), 8, C_CYAN);
+  char wb[8];
+  snprintf(wb, sizeof(wb), "W%u", (unsigned)ssWave);
+  textAt(64, 3, wb, C_CYAN, 1);
+
+  if (ssWaveGap) {
+    if ((millis() / 200) & 1) {
+      textCenter(56, ssBoss ? "BOSS INCOMING" : "WAVE CLEARED!", C_GOLD, 2);
+    }
+  }
+  if (ssPhase == GP_READY) {
+    dimScreen(1);
+    panel(18, 36, 124, 56, C_PANEL, C_EDGE);
+    textCenter(42, "NOVA STRIKE", C_ACCENT, 2);
+    textCenter(62, "JOYSTICK=MOVE", C_TEXT, 1);
+    textCenter(70, "BTN=FIRE (TAP FAST)", C_TEXT, 1);
+    if ((millis() / 400) & 1) textCenter(82, "PRESS TO LAUNCH", C_CYAN, 1);
+  } else if (ssPhase == GP_OVER) {
+    overOverlay("GAME OVER", ssScore, bestScore[G_SPACE], C_RED);
+  }
+}

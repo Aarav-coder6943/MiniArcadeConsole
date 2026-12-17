@@ -1,0 +1,450 @@
+// ============================================================================
+//  PART 2 - Shared UI helpers, particle system, and the idle pet "PIP"
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+//  Forward declarations for the top-level state machine (defined in PART 9)
+// ---------------------------------------------------------------------------
+enum SysState : uint8_t { ST_BOOT = 0, ST_PET, ST_MENU, ST_GAME };
+void enterMenu(void);
+void enterPet(bool startSleepy);
+void gameLaunch(uint8_t id);
+void gameFrame(void);        // runs the active game for one frame
+
+// ---------------------------------------------------------------------------
+//  9. TEXT + SHAPE HELPERS  (GFX font is 6x8 px cells at size 1)
+// ---------------------------------------------------------------------------
+static void textAt(int16_t x, int16_t y, const char *s, uint16_t color, uint8_t size) {
+  fb.setTextColor(color);
+  fb.setTextSize(size);
+  fb.setCursor(x, y);
+  fb.print(s);
+}
+static void textCenter(int16_t y, const char *s, uint16_t color, uint8_t size) {
+  int16_t w = (int16_t)(strlen(s) * 6) * size - size;
+  textAt((SCREEN_W - w) / 2, y, s, color, size);
+}
+static void textCenterX(int16_t x, int16_t y, const char *s, uint16_t color, uint8_t size) {
+  int16_t w = (int16_t)(strlen(s) * 6) * size - size;
+  textAt(x - w / 2, y, s, color, size);
+}
+//  Print an integer centred on X (small stack buffer, no String class)
+static void numCenter(int16_t y, int32_t v, uint16_t color, uint8_t size) {
+  char b[12];
+  snprintf(b, sizeof(b), "%ld", (long)v);
+  textCenter(y, b, color, size);
+}
+
+//  Rounded "cartridge" panel used by the menu and overlays
+static void panel(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t fill, uint16_t edge) {
+  fb.fillRoundRect(x, y, w, h, 3, fill);
+  fb.drawRoundRect(x, y, w, h, 3, edge);
+}
+
+//  Progress / health style bar
+static void barDraw(int16_t x, int16_t y, int16_t w, int16_t h,
+                    int16_t full, uint16_t col, uint16_t back) {
+  fb.fillRect(x, y, w, h, back);
+  if (full > 0) fb.fillRect(x, y, full, h, col);
+  fb.drawRect(x - 1, y - 1, w + 2, h + 2, C_EDGE);
+}
+
+//  Soft full-screen dim used behind overlays (single pass over the buffer)
+static void dimScreen(uint8_t shift) {
+  uint32_t n = (uint32_t)SCREEN_W * SCREEN_H;
+  uint16_t *p = fb.px;
+  while (n--) {
+    uint16_t c = *p;
+    uint8_t r = (uint8_t)((c >> 11) & 0x1F);
+    uint8_t g = (uint8_t)((c >> 5) & 0x3F);
+    uint8_t b = (uint8_t)(c & 0x1F);
+    r >>= shift; g >>= shift; b >>= shift;
+    *p++ = (uint16_t)((r << 11) | (g << 5) | b);
+  }
+}
+
+//  Quick white flash for impacts (drawn as translucent-ish checker)
+static void flashOverlay(uint8_t amount) {  // amount 0..8
+  if (amount == 0) return;
+  uint32_t n = (uint32_t)SCREEN_W * SCREEN_H;
+  uint16_t *p = fb.px;
+  uint16_t add = (uint16_t)(amount * 41);   // per-channel lift
+  while (n--) {
+    uint16_t c = *p;
+    uint8_t r = (uint8_t)((c >> 11) & 0x1F);
+    uint8_t g = (uint8_t)((c >> 5) & 0x3F);
+    uint8_t b = (uint8_t)(c & 0x1F);
+    r = (uint8_t)clampi((int16_t)(r + (add >> 5)), 0, 31);
+    g = (uint8_t)clampi((int16_t)(g + (add >> 4)), 0, 63);
+    b = (uint8_t)clampi((int16_t)(b + (add >> 5)), 0, 31);
+    *p++ = (uint16_t)((r << 11) | (g << 5) | b);
+  }
+}
+
+//  Screen shake: whole-frame jitter applied at present() time
+int8_t shakeX = 0, shakeY = 0;
+static void shakeAdd(int8_t mag) {
+  shakeX = (int8_t)((int8_t)(rnd(2 * mag + 1)) - mag);
+  shakeY = (int8_t)((int8_t)(rnd(2 * mag + 1)) - mag);
+}
+
+// ---------------------------------------------------------------------------
+//  10. TINY SHARED PARTICLE SYSTEM  (fixed pool, no allocation, ever)
+// ---------------------------------------------------------------------------
+enum PartType : uint8_t { PT_HEART = 0, PT_STAR, PT_Z, PT_SPARK, PT_COIN, PT_SMOKE };
+#define PART_MAX 12
+struct Particle {
+  int16_t x, y;
+  int8_t  vx, vy;
+  uint8_t life, maxLife;
+  uint8_t type;
+};
+Particle parts[PART_MAX];
+
+static void partsClear(void) { memset(parts, 0, sizeof(parts)); }
+static void partsSpawn(uint8_t type, int16_t x, int16_t y, int8_t vx, int8_t vy, uint8_t life) {
+  for (uint8_t i = 0; i < PART_MAX; i++) {
+    if (parts[i].life == 0) {
+      parts[i].type = type; parts[i].x = x; parts[i].y = y;
+      parts[i].vx = vx; parts[i].vy = vy;
+      parts[i].life = life; parts[i].maxLife = life;
+      return;
+    }
+  }
+}
+static void partsUpdate(void) {
+  for (uint8_t i = 0; i < PART_MAX; i++) {
+    if (parts[i].life) {
+      parts[i].x = (int16_t)(parts[i].x + parts[i].vx);
+      parts[i].y = (int16_t)(parts[i].y + parts[i].vy);
+      if (--parts[i].life == 0) parts[i].vx = parts[i].vy = 0;
+    }
+  }
+}
+static void drawHeartS(int16_t x, int16_t y, uint16_t c) {
+  fb.fillCircle(x - 2, y, 3, c);
+  fb.fillCircle(x + 2, y, 3, c);
+  fb.fillTriangle(x - 5, y, x + 5, y, x, y + 6, c);
+}
+static void drawStarS(int16_t x, int16_t y, uint16_t c) {
+  fb.drawPixel(x, y - 3, c); fb.drawPixel(x, y + 3, c);
+  fb.drawPixel(x - 3, y, c); fb.drawPixel(x + 3, y, c);
+  fb.drawPixel(x - 1, y - 1, c); fb.drawPixel(x + 1, y - 1, c);
+  fb.drawPixel(x - 1, y + 1, c); fb.drawPixel(x + 1, y + 1, c);
+  fb.drawPixel(x, y, 0xFFFF);
+}
+static void drawSparkS(int16_t x, int16_t y, uint16_t c) {
+  fb.drawFastHLine(x - 2, y, 5, c);
+  fb.drawFastVLine(x, y - 2, 5, c);
+}
+static void partsDraw(void) {
+  for (uint8_t i = 0; i < PART_MAX; i++) {
+    Particle *p = &parts[i];
+    if (!p->life) continue;
+    switch (p->type) {
+      case PT_HEART: drawHeartS(p->x, p->y, C_PINK); break;
+      case PT_STAR:  drawStarS(p->x, p->y, C_GOLD); break;
+      case PT_Z:     textAt(p->x, p->y, "z", C_DIM, 1); break;
+      case PT_SPARK: drawSparkS(p->x, p->y, 0xFFFF); break;
+      case PT_COIN:  fb.fillCircle(p->x, p->y, 3, C_GOLD);
+                     fb.drawCircle(p->x, p->y, 3, RGB(180,120,0)); break;
+      case PT_SMOKE: fb.fillCircle(p->x, p->y, (p->life > 8) ? 3 : 2, RGB(150,150,160)); break;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  11. THE IDLE PET  "PIP"
+// ---------------------------------------------------------------------------
+//  An original bean-shaped desk companion built entirely from primitives:
+//  expressive eyes with gaze + blinking, squash & stretch, breathing,
+//  curiosity, happiness, sleepiness, yawning, sleeping, dreaming and a
+//  wake-up animation.  All timing is millis()-based and non-blocking.
+//
+//  Pip is shown at power-on and after 15 s of inactivity.  A short button
+//  press wakes it and opens the launcher (that press is fully consumed here).
+// ---------------------------------------------------------------------------
+enum PetAnim : uint8_t {
+  PET_BREATHE = 0, PET_LOOK, PET_CURIOUS, PET_HAPPY,
+  PET_SLEEPY, PET_YAWN, PET_SLEEP, PET_DREAM, PET_SURPRISE, PET_WAKE
+};
+
+#define PET_CX       80    // centre X of the face
+#define PET_FACE_CY  56    // vertical centre of the eyes
+#define PET_BASE    108    // lower area: hearts / Z's rise from around here
+#define PET_EYE_SEP  16    // eye centre offset from PET_CX
+#define PET_EYE_W    20    // eye width fully open
+#define PET_EYE_H    16    // eye height fully open (petEyeOpen 16 -> 16 px)
+
+uint8_t  petAnim   = PET_BREATHE;
+uint32_t petT      = 0;    // ms in current animation
+uint32_t petDur    = 0;    // ms the current animation lasts (0 = until changed)
+uint8_t  petPhase  = 0;    // breathing phase 0..63
+int8_t   petGx = 0, petGy = 0;      // gaze target   (-2..2)
+int8_t   petGcx = 0, petGcy = 0;    // eased gaze
+uint8_t  petBlink  = 0;    // frames of blink remaining (0 = eyes open)
+uint16_t petBlinkWait = 60;
+uint8_t  petEyeOpen = 12;  // 0 (closed) .. 12 (wide)
+uint8_t  petMouth  = 0;    // 0 none, 1 smile, 2 open, 3 yawn, 4 line
+bool     petIdle   = false; // true once the 15 s idle timeout fired
+bool     petWakeDone = false;
+uint16_t petHeartT = 0;
+uint16_t petZT     = 0;
+int8_t   petHop    = 0;    // vertical hop offset during wake-up
+
+static void petSet(uint8_t anim, uint32_t dur) {
+  petAnim = anim; petT = 0; petDur = dur;
+}
+
+//  Reset everything and place Pip on screen (called from enterPet()).
+void petInit(bool startSleepy) {
+  partsClear();
+  petIdle = startSleepy;
+  petGx = petGy = petGcx = petGcy = 0;
+  petBlink = 0; petBlinkWait = 30 + (uint16_t)rnd(40);
+  petHeartT = 0; petZT = 0; petHop = 0;
+  petEyeOpen = 12; petMouth = 1;
+  if (startSleepy) petSet(PET_SLEEPY, 1200 + rnd(900));
+  else             petSet(PET_BREATHE, 2000 + rnd(2000));
+}
+
+//  Weighted random pick of the next behaviour.
+static uint8_t petChooseNext(void) {
+  uint16_t r = rnd(100);
+  if (petIdle) {                       // sleepy palette
+    if (r < 18) return PET_LOOK;
+    if (r < 40) return PET_SLEEPY;
+    if (r < 58) return PET_CURIOUS;
+    if (r < 74) return PET_BREATHE;
+    if (r < 90) return PET_HAPPY;
+    return PET_LOOK;
+  }
+  if (r < 24) return PET_LOOK;         // awake palette
+  if (r < 46) return PET_BREATHE;
+  if (r < 68) return PET_CURIOUS;
+  if (r < 88) return PET_HAPPY;
+  return PET_SURPRISE;
+}
+
+//  Called when the user flicks the joystick while Pip is on screen.
+void petReact(int8_t dx, int8_t dy) {
+  if (petAnim == PET_WAKE) return;
+  petGx = (int8_t)clampi(dx, -2, 2);
+  petGy = (int8_t)clampi(dy, -2, 2);
+  if (petAnim == PET_SLEEP || petAnim == PET_DREAM) {
+    petZT = 0;                                  // sleeping: just stir
+  } else if (petAnim != PET_YAWN && petAnim != PET_SLEEPY) {
+    petSet(PET_CURIOUS, 1100 + rnd(700));
+  }
+}
+
+//  Button press: play the wake-up animation, then jump to the launcher.
+void petWakeStart(void) {
+  partsClear();
+  petHop = 0;
+  petSet(PET_WAKE, 950);
+}
+
+static void petUpdate(void) {
+  uint32_t dt = 33;                       // fixed frame step
+  petT += dt;
+  petPhase = (uint8_t)((petPhase + ((petAnim == PET_SLEEP || petAnim == PET_DREAM) ? 1 : 2)) & 63);
+
+  // ease the gaze toward its target
+  if (petGcx < petGx) petGcx++; else if (petGcx > petGx) petGcx--;
+  if (petGcy < petGy) petGcy++; else if (petGcy > petGy) petGcy--;
+
+  // independent blink cycle (never while asleep - eyes already closed)
+  if (petAnim != PET_SLEEP && petAnim != PET_DREAM && petAnim != PET_YAWN &&
+      petAnim != PET_WAKE && petAnim != PET_SURPRISE) {
+    if (petBlink) {
+      if (--petBlink == 0) petBlinkWait = 50 + (uint16_t)rnd(120);
+    } else if (petBlinkWait) {
+      petBlinkWait--;
+    } else {
+      petBlink = 4 + (uint8_t)rnd(3);
+    }
+  }
+
+  // per-state eye / mouth targets
+  uint8_t eyeTarget = 12;
+  switch (petAnim) {
+    case PET_BREATHE: petMouth = 1; break;
+    case PET_LOOK:    petMouth = 1; break;
+    case PET_CURIOUS: petMouth = 1; eyeTarget = 13; break;
+    case PET_HAPPY:   petMouth = 2; break;
+    case PET_SLEEPY:  petMouth = 4; eyeTarget = 5; break;
+    case PET_YAWN:    petMouth = 3; eyeTarget = 2; break;
+    case PET_SLEEP:   petMouth = 4; eyeTarget = 0; break;
+    case PET_DREAM:   petMouth = 4; eyeTarget = 0; break;
+    case PET_SURPRISE:petMouth = 3; eyeTarget = 16; break;
+    case PET_WAKE:    petMouth = 2; eyeTarget = 16; break;
+  }
+  if (petBlink && petAnim != PET_SLEEP && petAnim != PET_DREAM &&
+      petAnim != PET_YAWN) eyeTarget = 1;
+  if (petEyeOpen < eyeTarget) petEyeOpen++; else if (petEyeOpen > eyeTarget) petEyeOpen--;
+
+  // happiness emits hearts, sleep emits Z's
+  if (petAnim == PET_HAPPY) {
+    if (++petHeartT >= 14) { petHeartT = 0;
+      partsSpawn(PT_HEART, PET_CX - 20 + (int16_t)rnd(40), PET_BASE - 52,
+                 (int8_t)((int8_t)rnd(3) - 1), -1, 30); }
+  }
+  if (petAnim == PET_SLEEP || petAnim == PET_DREAM) {
+    if (++petZT >= 40) { petZT = 0;
+      partsSpawn(PT_Z, PET_CX + 18, PET_BASE - 46, 0, -1, 46); }
+  }
+  if (petIdle && rnd(90) == 0 && petAnim != PET_SLEEP && petAnim != PET_DREAM) {
+    partsSpawn(PT_SPARK, 10 + (int16_t)rnd(140), 18 + (int16_t)rnd(70), 0, 0, 18);
+  }
+
+  // state progression
+  if (petDur && petT >= petDur) {
+    switch (petAnim) {
+      case PET_SLEEPY: petSet(PET_YAWN, 1000); petGx = petGy = 0; break;
+      case PET_YAWN:   petSet(PET_SLEEP, 8000 + rnd(6000)); break;
+      case PET_SLEEP:  if (rnd(100) < 35) petSet(PET_DREAM, 2200);
+                       else petSet(PET_SLEEP, 6000 + rnd(5000)); break;
+      case PET_DREAM:  petSet(PET_SLEEP, 6000 + rnd(5000)); break;
+      case PET_SURPRISE: petGx = 0; petSet(PET_BREATHE, 2000 + rnd(2000)); break;
+      case PET_WAKE:   petWakeDone = true; break;
+      default:         petSet(petChooseNext(), 1800 + rnd(2600)); break;
+    }
+  }
+  // auto-wake after a long sleep so the pet never stays frozen forever
+  if (petAnim == PET_SLEEP && petT > 15000 && rnd(60) == 0) {
+    petSet(PET_YAWN, 900);
+  }
+
+  // wake-up hop
+  if (petAnim == PET_WAKE) {
+    if (petT < 260)      petHop = -(int8_t)(petT / 30);
+    else if (petT < 420) petHop = -(int8_t)(8 - (petT - 260) / 20);
+    else petHop = 0;
+  } else petHop = 0;
+
+  partsUpdate();
+}
+
+//  breathing / squash-stretch value for the current frame
+static int16_t petBob(void) {
+  int16_t v = (petPhase < 32) ? (int16_t)petPhase : (int16_t)(64 - petPhase); // 0..32
+  int16_t amp = 10;
+  if (petAnim == PET_SLEEP || petAnim == PET_DREAM || petAnim == PET_SLEEPY) amp = 6;
+  if (petAnim == PET_WAKE || petAnim == PET_SURPRISE) amp = 14;
+  return (v * amp) / 32 - amp / 2;   // -amp/2 .. +amp/2
+}
+
+// ---------------------------------------------------------------------------
+//  11b. THE FACE - two rounded-square eyes and a tiny smile, nothing else
+// ---------------------------------------------------------------------------
+//  Everything the companion expresses is carried by the eyes: their height
+//  (blink / squint / widen), the pupil offset (gaze) and a 2 px float, plus
+//  a 5x2 px smile.  No body, no ears, no background - pure black field.
+//
+//  h = eye height in pixels:  0/1 = closed, 16 = wide open.
+static void petEye(int16_t x, int16_t y, int16_t h, bool sleepCurl) {
+  if (h <= 1) {                       // closed: a short, soft lid
+    if (sleepCurl) {                  // sleeping lids droop gently downwards
+      fb.drawPixel((int16_t)(x - 6), (int16_t)(y - 1), P_MOUTH);
+      fb.drawFastHLine((int16_t)(x - 5), y, 11, P_MOUTH);
+      fb.drawPixel((int16_t)(x + 6), (int16_t)(y - 1), P_MOUTH);
+    } else {                          // a blink reads as a flat rounded bar
+      fb.fillRoundRect((int16_t)(x - 6), (int16_t)(y - 1), 13, 3, 1, P_FACE);
+    }
+    return;
+  }
+  if (h > PET_EYE_H) h = PET_EYE_H;
+  int16_t w = (int16_t)(PET_EYE_W - (PET_EYE_H - h) / 2);   // squishes a bit
+  int16_t r = (int16_t)(h >> 1); if (r > 5) r = 5;          // rounded corners
+
+  fb.fillRoundRect((int16_t)(x - w / 2), (int16_t)(y - h / 2), w, h, r, P_FACE);
+  fb.drawRoundRect((int16_t)(x - w / 2), (int16_t)(y - h / 2), w, h, r, P_RIM);
+
+  // pupil: a smaller rounded square that drifts with the eased gaze
+  int16_t ph = (int16_t)(h - 9); if (ph < 3) ph = 3;
+  int16_t pw = 9; if (pw > w - 4) pw = (int16_t)(w - 4);
+  int16_t px = (int16_t)(x + petGcx);
+  int16_t py = (int16_t)(y + petGcy);
+  fb.fillRoundRect((int16_t)(px - pw / 2), (int16_t)(py - ph / 2), pw, ph, 2,
+                   P_PUPIL);
+  fb.drawPixel((int16_t)(px - pw / 2 + 1), (int16_t)(py - ph / 2 + 1), 0xFFFF);
+}
+
+static void petDrawFace(int16_t cx, int16_t cy, bool sleeping) {
+  int16_t eh = petEyeOpen;               // 0 (shut) .. 16 (wide)
+  int16_t ey = (int16_t)(cy - 3);
+  for (int8_t s = -1; s <= 1; s += 2) {
+    petEye((int16_t)(cx + s * PET_EYE_SEP), ey, eh, sleeping);
+  }
+
+  // --- the mouth: tiny by design -------------------------------------------
+  int16_t my = (int16_t)(cy + 13);
+  switch (petMouth) {
+    case 2:   // happy - the smile opens a little
+      fb.fillRoundRect((int16_t)(cx - 4), my, 9, 4, 2, P_MOUTH);
+      fb.fillRect((int16_t)(cx - 2), (int16_t)(my + 2), 5, 2, P_PUPIL);
+      break;
+    case 3:   // yawn / surprise - a tiny "o"
+      fb.fillCircle(cx, (int16_t)(my + 1), 3, P_MOUTH);
+      fb.fillCircle(cx, (int16_t)(my + 1), 1, P_PUPIL);
+      break;
+    case 4:   // sleepy - a flat 3 px dash
+      fb.drawFastHLine((int16_t)(cx - 1), my, 3, P_MOUTH);
+      break;
+    default:  // 1 = the tiny smile, 0 = nothing at all
+      if (petMouth == 1) {
+        fb.drawPixel((int16_t)(cx - 2), my, P_MOUTH);
+        fb.drawPixel((int16_t)(cx - 1), (int16_t)(my + 1), P_MOUTH);
+        fb.drawPixel(cx, (int16_t)(my + 1), P_MOUTH);
+        fb.drawPixel((int16_t)(cx + 1), (int16_t)(my + 1), P_MOUTH);
+        fb.drawPixel((int16_t)(cx + 2), my, P_MOUTH);
+      }
+      break;
+  }
+}
+
+//  Held for a suspiciously long time on the pet screen -> almost certainly a
+//  wiring problem rather than a real 5 second press, so say so on screen.
+static bool btnLooksStuck(void) {
+  static uint32_t heldSince = 0;
+  if (!J.btn) { heldSince = 0; return false; }
+  if (!heldSince) { heldSince = millis(); return false; }
+  return (millis() - heldSince) > 5000UL;
+}
+
+static void petDraw(void) {
+  // --- background: nothing at all, pure black ---
+  fb.fillScreen(C_BLACK);
+
+  bool sleeping = (petAnim == PET_SLEEP || petAnim == PET_DREAM);
+  int16_t bob = (int16_t)(petBob() / 2);          // gentle +/-2 px float
+  int16_t cy  = (int16_t)(PET_FACE_CY + bob + petHop);   // petHop is negative = up
+
+  petDrawFace(PET_CX, cy, sleeping || petAnim == PET_YAWN || petEyeOpen <= 2);
+
+  // --- floating state glyphs (kept faint so the field stays black) ---
+  if (petAnim == PET_CURIOUS) {
+    textAt((int16_t)(PET_CX + 34), (int16_t)(cy - 24), "?", RGB(60,110,160), 2);
+  } else if (petAnim == PET_SURPRISE) {
+    textAt((int16_t)(PET_CX + 34), (int16_t)(cy - 26), "!", RGB(150,128,54), 2);
+  }
+
+  partsDraw();
+
+  // --- hint: always on screen, slow pulse, so the button is obviously live ---
+  if (petAnim != PET_WAKE) {
+    uint16_t col = ((millis() / 400) & 1) ? RGB(158,164,192) : RGB(92,98,126);
+    textCenter(116, "PRESS = PLAY", col, 1);
+  }
+
+  // --- wiring self-test (see README: "the joystick button does nothing") ---
+#if BTN_TEST_DOT
+  // 4x4 dot, bottom-left: dim = switch line idle, green = press detected.
+  fb.fillRect(4, 121, 4, 4,
+              ((J.lvlHigh == J.activeHigh) ? C_GREEN : RGB(38,44,62)));
+#endif
+  if (btnLooksStuck() && petAnim != PET_WAKE) {
+    textCenter(104, "SW STUCK? CHECK WIRING", C_GOLD, 1);
+  }
+}
