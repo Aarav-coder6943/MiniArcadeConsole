@@ -65,6 +65,15 @@ These are hard-coded near the top of `MiniArcadeConsole.ino`.
 
 ---
 
+### Wiring diagram
+
+```mermaid
+graph LR
+    T["ST7735 TFT 128x160 (SPI)"] -->|"SCK 18 / MOSI 23 / CS 5 / DC 2 / RST 4"| E["ESP32 DevKit<br/>MiniArcadeConsole.ino"]
+    J["Analog joystick"] -->|"VRX 34 / VRY 35 (ADC)<br/>SW 27 (active LOW)"| E
+    E --> G["10 games + idle pet<br/>top-level state machine"]
+```
+
 ## 3. Software requirements
 
 ### Board support
